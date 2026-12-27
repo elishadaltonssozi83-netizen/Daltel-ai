@@ -3,6 +3,7 @@ import io
 import json
 import os
 import re
+import textwrap
 import uuid
 import streamlit as st
 from gtts import gTTS
@@ -21,30 +22,52 @@ MODEL_CHAIN = [
 ]
 
 SYSTEM_INSTRUCTION = (
-    "You are Daltel AI, built by Daltel Hub. Respond clearly, naturally, and concisely."
+    "You are Daltel AI, built by Daltel Hub. Respond clearly, naturally, and thoroughly."
 )
+
+DEPTH_INSTRUCTIONS = {
+    "Detailed": (
+        "Provide thorough, well-structured explanations. When a user introduces a topic, "
+        "break it down into clear sections: overview, key subtopics, practical tools or "
+        "practice steps, common pitfalls, and next steps."
+    ),
+    "Deep Dive": (
+        "Act as a senior mentor. Give an exhaustive, structured breakdown with subtopics, "
+        "architecture or concepts, real-world examples, a study or execution order, and "
+        "follow-up exercises."
+    ),
+    "Concise": "Keep responses brief and direct.",
+}
 
 RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 
-DALTEL_SVG_RAW = (
-    '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160" viewBox="0 0 160 160">'
-    '<defs>'
-    '<linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
-    '<stop offset="0%" stop-color="#22D3EE"/>'
-    '<stop offset="55%" stop-color="#6366F1"/>'
-    '<stop offset="100%" stop-color="#A855F7"/>'
-    '</linearGradient>'
-    '</defs>'
-    '<rect x="8" y="8" width="144" height="144" rx="40" fill="#0B1020"/>'
-    '<circle cx="80" cy="80" r="46" fill="none" stroke="url(#g)" stroke-width="8" stroke-dasharray="210 56"/>'
-    '<polygon points="80,34 116,80 80,126 44,80" fill="#E0E7FF"/>'
-    '<circle cx="80" cy="80" r="14" fill="#0B1020"/>'
+WATERMARK_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="260" height="160" viewBox="0 0 260 160">'
+    '<g transform="rotate(-18 130 80)" fill="#93C5FD" fill-opacity="0.06" '
+    'font-family="system-ui, -apple-system, sans-serif" font-size="22" font-weight="700" letter-spacing="4">'
+    '<text x="18" y="62">DALTEL AI</text>'
+    '<text x="78" y="132">DALTEL AI</text>'
+    '</g>'
+    '</svg>'
+)
+WATERMARK_URI = "data:image/svg+xml;base64," + base64.b64encode(
+    WATERMARK_SVG.encode("utf-8")
+).decode("ascii")
+
+MIC_BADGE_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none">'
+    '<rect x="9" y="3" width="6" height="11" rx="3" fill="#38BDF8"/>'
+    '<path d="M5.5 11.5C5.5 15.1 8.4 18 12 18C15.6 18 18.5 15.1 18.5 11.5" '
+    'stroke="#93C5FD" stroke-width="2" stroke-linecap="round"/>'
+    '<line x1="12" y1="18" x2="12" y2="21.5" stroke="#93C5FD" stroke-width="2" stroke-linecap="round"/>'
     '</svg>'
 )
 
-DALTEL_LOGO_URI = "data:image/svg+xml;base64," + base64.b64encode(
-    DALTEL_SVG_RAW.encode("utf-8")
-).decode("ascii")
+
+def render_html(html: str) -> None:
+    cleaned = textwrap.dedent(html).strip()
+    cleaned = re.sub(r">\s+<", "><", cleaned)
+    st.markdown(cleaned, unsafe_allow_html=True)
 
 
 def get_api_key() -> str:
@@ -53,7 +76,7 @@ def get_api_key() -> str:
     return os.getenv("GEMINI_API_KEY", "").strip()
 
 
-def clean_for_speech(text: str, max_chars: int = 350) -> str:
+def clean_for_speech(text: str, max_chars: int = 500) -> str:
     plain = re.sub(r"[#*_`~>\[\]()]+", " ", text)
     plain = re.sub(r"\s+", " ", plain).strip()
     return plain[:max_chars]
@@ -158,9 +181,14 @@ def build_history_contents(
     return contents
 
 
-def generate_with_fallback(client: genai.Client, contents: list) -> tuple[str, str]:
+def generate_with_fallback(
+    client: genai.Client,
+    contents: list,
+    depth_mode: str = "Detailed",
+) -> tuple[str, str]:
     last_error: Exception | None = None
-    config = types.GenerateContentConfig(system_instruction=SYSTEM_INSTRUCTION)
+    instruction = f"{SYSTEM_INSTRUCTION} {DEPTH_INSTRUCTIONS.get(depth_mode, DEPTH_INSTRUCTIONS['Detailed'])}"
+    config = types.GenerateContentConfig(system_instruction=instruction)
 
     for model_name in MODEL_CHAIN:
         try:
@@ -219,12 +247,91 @@ def export_memory_json(threads: dict) -> str:
 
 init_threads()
 
-col_logo, col_title = st.columns([1, 5], vertical_alignment="center")
-with col_logo:
-    st.image(DALTEL_LOGO_URI, width=64)
-with col_title:
-    st.title("Daltel AI")
-    st.caption("Built by Daltel Hub")
+render_html(
+    f"""
+    <style>
+    .stApp {{
+        background-color: #07132b;
+        background-image:
+            url("{WATERMARK_URI}"),
+            radial-gradient(circle at 20% 0%, rgba(37, 99, 235, 0.36), transparent 55%),
+            radial-gradient(circle at 85% 15%, rgba(14, 165, 233, 0.22), transparent 50%),
+            linear-gradient(180deg, #07132b 0%, #091d42 55%, #061024 100%);
+        background-repeat: repeat, no-repeat, no-repeat, no-repeat;
+        background-size: 260px 160px, cover, cover, cover;
+        color: #f1f5f9;
+    }}
+    .block-container {{
+        padding-top: 1.2rem;
+        padding-bottom: 6.5rem;
+    }}
+    .daltel-top-bar {{
+        position: sticky;
+        top: 0.25rem;
+        z-index: 20;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 12px 18px;
+        margin-bottom: 18px;
+        border-radius: 16px;
+        background: rgba(7, 24, 58, 0.88);
+        backdrop-filter: blur(10px);
+        border: 1px solid rgba(96, 165, 250, 0.28);
+    }}
+    .daltel-top-title {{
+        font-size: 1.25rem;
+        font-weight: 700;
+        letter-spacing: 0.02em;
+        color: #eff6ff;
+    }}
+    .daltel-top-sub {{
+        font-size: 0.78rem;
+        color: #93c5fd;
+    }}
+    .daltel-mic-chip {{
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 5px 10px;
+        border-radius: 999px;
+        background: rgba(15, 44, 96, 0.82);
+        border: 1px solid rgba(56, 189, 248, 0.35);
+        color: #e0f2fe;
+        font-size: 0.76rem;
+        font-weight: 600;
+        margin-bottom: 6px;
+    }}
+    [data-testid="stChatMessageAvatarAssistant"],
+    [data-testid="stChatMessageAvatarUser"] {{
+        display: none !important;
+    }}
+    [data-testid="stChatMessage"] {{
+        background: rgba(11, 34, 77, 0.65);
+        border: 1px solid rgba(96, 165, 250, 0.18);
+        border-radius: 14px;
+        padding: 10px 14px;
+    }}
+    [data-testid="stAudioInput"] {{
+        background: rgba(9, 29, 66, 0.78);
+        border: 1px solid rgba(96, 165, 250, 0.28);
+        border-radius: 14px;
+        padding: 6px 10px;
+    }}
+    </style>
+    """
+)
+
+render_html(
+    """
+    <div class="daltel-top-bar">
+        <div>
+            <div class="daltel-top-title">Daltel AI</div>
+            <div class="daltel-top-sub">Daltel Hub</div>
+        </div>
+    </div>
+    """
+)
 
 api_key = get_api_key()
 if not api_key:
@@ -232,12 +339,13 @@ if not api_key:
     st.stop()
 
 with st.sidebar:
-    st.image(DALTEL_LOGO_URI, width=56)
     st.subheader("Daltel AI")
     st.caption("Daltel Hub")
 
+    depth_mode = st.selectbox("Depth", ["Detailed", "Deep Dive", "Concise"], index=0)
     use_cross_chat_memory = st.toggle("Memory", value=True)
-    speak_replies = st.toggle("Voice output", value=False)
+    speak_replies = st.toggle("Voice output", value=True)
+    autoplay_latest = st.toggle("Autoplay reply", value=True)
     show_model_badge = st.toggle("Model tag", value=False)
 
     if st.button("New chat", use_container_width=True):
@@ -286,31 +394,31 @@ with st.sidebar:
 active_thread = st.session_state.threads[st.session_state.active_thread_id]
 messages = active_thread["messages"]
 
-if not messages:
-    _, c_mid, _ = st.columns([1, 2, 1])
-    with c_mid:
-        st.image(DALTEL_LOGO_URI, width=160)
 
-
-def render_message(message: dict) -> None:
-    is_user = message["role"] == "user"
-    avatar = None if is_user else DALTEL_LOGO_URI
-    with st.chat_message("user" if is_user else "assistant", avatar=avatar):
+def render_message(message: dict, autoplay: bool = False) -> None:
+    role = "user" if message["role"] == "user" else "assistant"
+    with st.chat_message(role):
         if message.get("user_audio"):
             st.audio(message["user_audio"], format="audio/wav")
         if message.get("content"):
             st.markdown(message["content"])
-        if message.get("model") and show_model_badge and not is_user:
+        if message.get("model") and show_model_badge and role == "assistant":
             st.caption(f"Model: {message['model']}")
         if message.get("reply_audio"):
-            st.audio(message["reply_audio"], format="audio/mp3")
+            st.audio(message["reply_audio"], format="audio/mp3", autoplay=autoplay)
 
 
-for message in messages:
-    render_message(message)
+last_idx = len(messages) - 1
+for idx, message in enumerate(messages):
+    is_latest_assistant = (idx == last_idx) and (message["role"] == "assistant")
+    should_play = is_latest_assistant and bool(message.get("should_autoplay"))
+    render_message(message, autoplay=should_play)
+    if should_play:
+        message["should_autoplay"] = False
 
 voice_input = None
 if hasattr(st, "audio_input"):
+    render_html(f'<div class="daltel-mic-chip">{MIC_BADGE_SVG}<span>Voice</span></div>')
     voice_input = st.audio_input(
         "Voice input",
         key=f"daltel_voice_{st.session_state.voice_turn_counter}",
@@ -333,6 +441,7 @@ elif text_prompt:
     submitted_text = text_prompt
 
 if submitted_text or submitted_audio is not None:
+    is_voice_turn = submitted_audio is not None
     display_text = submitted_text if submitted_text else "Voice message"
     if active_thread["title"] == "New chat":
         active_thread["title"] = display_text[:32].strip() or "Voice chat"
@@ -360,13 +469,18 @@ if submitted_text or submitted_audio is not None:
                 audio_bytes=submitted_audio,
                 memory_context=memory_context,
             )
-            reply_text, used_model = generate_with_fallback(client, contents)
+            reply_text, used_model = generate_with_fallback(
+                client,
+                contents,
+                depth_mode=depth_mode,
+            )
         except Exception as exc:
             st.error(f"Could not complete request: {exc}")
             st.stop()
 
     reply_audio = None
-    if speak_replies:
+    should_speak = speak_replies or is_voice_turn
+    if should_speak:
         try:
             reply_audio = text_to_speech_mp3(reply_text)
         except Exception:
@@ -377,13 +491,11 @@ if submitted_text or submitted_audio is not None:
         "content": reply_text,
         "model": used_model,
         "reply_audio": reply_audio,
+        "should_autoplay": bool(reply_audio and (autoplay_latest or is_voice_turn)),
     }
     messages.append(assistant_msg)
-    render_message(assistant_msg)
+    st.rerun()
 
-    if submitted_audio is not None:
-        st.session_state.voice_turn_counter += 1
-        st.rerun()
 
 
 
