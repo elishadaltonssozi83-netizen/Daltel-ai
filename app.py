@@ -19,12 +19,6 @@ st.set_page_config(page_title="Daltel AI", page_icon="◇", layout="centered")
 TABLE_NAME = "daltel_chats"
 BUCKET_NAME = "daltel-uploads"
 DEFAULT_MODEL = "gemini-3.8-flash"
-MODEL_CHOICES = [
-    "gemini-3.8-flash",
-    "gemini-3.6-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-4-hydrogen",
-]
 FALLBACK_ORDER = [
     "gemini-3.5-flash-lite",
     "gemini-3.6-flash",
@@ -236,14 +230,13 @@ def _call_model_with_timeout(
 
 def generate_reply_with_fallback(
     client: genai.Client,
-    preferred_model: str,
     mode: str,
     history: list[dict],
     user_text: str,
     uploaded_file,
     camera_snap,
     voice_clip,
-) -> tuple[str, str, list[str]]:
+) -> tuple[str, str]:
     contents: list = []
     mode_instruction = (
         "Break the answer into clear, actionable steps and checkboxes."
@@ -284,23 +277,19 @@ def generate_reply_with_fallback(
     contents.append(f"User: {user_text}")
 
     candidates: list[str] = []
-    for m in [preferred_model, *FALLBACK_ORDER]:
+    for m in [DEFAULT_MODEL, *FALLBACK_ORDER]:
         if m and m not in candidates:
             candidates.append(m)
 
-    skipped: list[str] = []
     last_exc: Exception | None = None
-
     for candidate in candidates:
         try:
             text = _call_model_with_timeout(client, candidate, contents)
-            return text, candidate, skipped
+            return text, candidate
         except FuturesTimeoutError as exc:
             last_exc = exc
-            skipped.append(f"{candidate} (timed out)")
         except Exception as exc:
             last_exc = exc
-            skipped.append(f"{candidate} ({type(exc).__name__})")
 
     raise RuntimeError(f"All models failed. Last error: {last_exc}")
 
@@ -311,15 +300,17 @@ for key, default_val in {
     "last_audio_chunks": [],
     "live_open": False,
     "mode": "Chat",
-    "model_name": DEFAULT_MODEL,
     "last_voice_hash": "",
     "last_cam_hash": "",
     "queued_prompt": None,
+    "draft_preview": "",
+    "dock_nonce": 0,
 }.items():
     if key not in st.session_state:
         st.session_state[key] = default_val
 
 gemini_client, supabase_client, missing_keys = init_clients()
+live_relay_url = get_secret("LIVE_RELAY_URL")
 
 st.markdown(
     """
@@ -331,25 +322,26 @@ st.markdown(
         white-space: nowrap;
     }
     .main .block-container {
-        padding-bottom: 6.2rem !important;
+        padding-bottom: 7.5rem !important;
     }
     [data-testid="stBottom"] {
         display: none !important;
     }
-    .daltel-topbar-badge {
+    .daltel-pill-brand {
         display: inline-flex;
         align-items: center;
-        justify-content: center;
-        padding: 0.38rem 0.95rem;
+        gap: 0.45rem;
+        padding: 0.35rem 0.9rem;
         border-radius: 999px;
-        background: #2563EB;
-        color: #FFFFFF;
+        background: rgba(37, 99, 235, 0.18);
+        border: 1px solid rgba(56, 189, 248, 0.35);
+        color: #F8FAFC;
         font-weight: 600;
         font-size: 0.9rem;
     }
     .daltel-welcome {
         text-align: center;
-        padding: 2.1rem 0.5rem 1.2rem 0.5rem;
+        padding: 2.2rem 0.5rem 1.2rem 0.5rem;
     }
     .daltel-welcome h2 {
         margin: 0.85rem 0 0 0;
@@ -357,7 +349,23 @@ st.markdown(
         font-weight: 500;
         letter-spacing: -0.02em;
     }
-    /* Single unified bottom pill anchored near the phone mouthpiece */
+    .daltel-preview-strip {
+        position: fixed;
+        left: 50%;
+        bottom: max(4.3rem, calc(env(safe-area-inset-bottom) + 3.8rem));
+        transform: translateX(-50%);
+        width: min(700px, calc(100vw - 1.2rem));
+        z-index: 998;
+        background: rgba(15, 23, 42, 0.92);
+        border: 1px solid rgba(56, 189, 248, 0.35);
+        border-radius: 999px;
+        padding: 0.28rem 0.85rem;
+        font-size: 0.86rem;
+        color: #E2E8F0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
     .daltel-single-dock {
         position: fixed;
         left: 50%;
@@ -365,15 +373,15 @@ st.markdown(
         transform: translateX(-50%);
         width: min(700px, calc(100vw - 1rem));
         z-index: 999;
-        background: #1B1D24;
-        border: 1px solid rgba(148, 163, 184, 0.24);
+        background: #141821;
+        border: 1px solid rgba(56, 189, 248, 0.35);
         border-radius: 999px;
         padding: 0.35rem 0.55rem;
-        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
     }
     .daltel-single-dock [data-testid="stHorizontalBlock"] {
         align-items: center !important;
-        gap: 0.35rem !important;
+        gap: 0.3rem !important;
     }
     .daltel-single-dock .stTextInput input {
         border: none !important;
@@ -401,17 +409,15 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# Top bar (name hidden from main canvas)
-t1, t2, t3, t4, t5 = st.columns([0.8, 2.4, 0.8, 1.5, 0.8], vertical_alignment="center")
+# Clean top bar (no model selector clutter)
+t1, t2, t3, t4 = st.columns([0.9, 5.4, 0.9, 0.9], vertical_alignment="center")
 with t1:
     if st.button("☰", key="nav_toggle", help="Chats & settings"):
         st.info("Open the sidebar drawer (top-left `>>` on mobile) for chats and voice settings.")
 with t2:
-    st.session_state.model_name = st.selectbox(
-        "Model",
-        MODEL_CHOICES,
-        index=MODEL_CHOICES.index(st.session_state.model_name),
-        label_visibility="collapsed",
+    st.markdown(
+        f'<div class="daltel-pill-brand"><img src="{AI_AVATAR}" width="22" style="border-radius:6px;" alt=""/><span>Daltel AI</span></div>',
+        unsafe_allow_html=True,
     )
 with t3:
     if st.button("✎", key="quick_new_chat", help="New chat"):
@@ -420,10 +426,10 @@ with t3:
         st.session_state.last_audio_chunks = []
         st.session_state.last_voice_hash = ""
         st.session_state.last_cam_hash = ""
+        st.session_state.draft_preview = ""
+        st.session_state.dock_nonce += 1
         st.rerun()
 with t4:
-    st.markdown('<div class="daltel-topbar-badge">Daltel</div>', unsafe_allow_html=True)
-with t5:
     st.image(USER_AVATAR, width=34)
 
 if missing_keys:
@@ -440,6 +446,8 @@ with st.sidebar:
         st.session_state.last_audio_chunks = []
         st.session_state.last_voice_hash = ""
         st.session_state.last_cam_hash = ""
+        st.session_state.draft_preview = ""
+        st.session_state.dock_nonce += 1
         st.rerun()
 
     for idx, row in enumerate(load_threads(supabase_client)):
@@ -452,14 +460,16 @@ with st.sidebar:
             st.rerun()
 
     st.divider()
-    st.header("Mode & Speed")
-    mode_choice = st.radio("Reply mode", ["Chat", "Task"], index=0 if st.session_state.mode == "Chat" else 1, horizontal=True)
-    st.session_state.mode = mode_choice
-    auto_fallback = st.toggle("Auto fallback to fastest model", value=True)
+    st.header("Mode & Voice")
+    st.session_state.mode = st.radio(
+        "Reply mode",
+        ["Chat", "Task"],
+        index=0 if st.session_state.mode == "Chat" else 1,
+        horizontal=True,
+    )
     auto_speak = st.toggle("Read full reply aloud", value=True)
     tts_lang = st.selectbox("Voice language", ["en", "sw", "fr"], index=0)
 
-# Generic welcome screen (no personal name)
 if not st.session_state.messages:
     st.markdown(
         f"""
@@ -479,14 +489,11 @@ if not st.session_state.messages:
                 st.session_state.queued_prompt = text
                 st.rerun()
 
-# Conversation history
 for msg in st.session_state.messages:
     role = msg.get("role", "user")
     avatar = AI_AVATAR if role == "assistant" else USER_AVATAR
     with st.chat_message(role, avatar=avatar):
         st.markdown(msg.get("content", ""))
-        if msg.get("meta"):
-            st.caption(msg["meta"])
         if msg.get("storage_path"):
             st.caption(f"Attached: `{msg['storage_path']}`")
 
@@ -500,21 +507,30 @@ if st.session_state.last_audio_chunks:
 uploaded_file = None
 voice_clip = None
 camera_snap = None
+nonce = st.session_state.dock_nonce
 
-# Single unified bottom-pinned control panel: [+]  [Ask Daltel AI...]  [Mic]  [Live]
+if st.session_state.draft_preview:
+    st.markdown(
+        f'<div class="daltel-preview-strip">{st.session_state.draft_preview}</div>',
+        unsafe_allow_html=True,
+    )
+
+# Single cylindrical bottom control panel: [+] [Ask Daltel AI... ➤] [Mic] [Live] [✕]
 st.markdown('<div class="daltel-single-dock">', unsafe_allow_html=True)
-d_plus, d_input, d_mic, d_live = st.columns([0.85, 6.25, 0.85, 1.15], vertical_alignment="center")
+d_plus, d_input, d_mic, d_live, d_clear = st.columns(
+    [0.8, 5.6, 0.8, 1.15, 0.75], vertical_alignment="center"
+)
 
 with d_plus:
     with st.popover("＋", width="stretch"):
         uploaded_file = st.file_uploader(
             "Photo or file",
             type=["png", "jpg", "jpeg", "webp", "pdf", "txt"],
-            key="dock_uploader",
+            key=f"dock_uploader_{nonce}",
         )
 
 with d_input:
-    with st.form("daltel_dock_form", clear_on_submit=True, border=False):
+    with st.form(f"daltel_dock_form_{nonce}", clear_on_submit=True, border=False):
         f_col, s_col = st.columns([7.8, 1.6], vertical_alignment="center")
         with f_col:
             form_prompt = st.text_input(
@@ -527,7 +543,7 @@ with d_input:
 
 with d_mic:
     with st.popover("🎙️", width="stretch"):
-        voice_clip = st.audio_input("Record voice", sample_rate=16000, key="dock_mic")
+        voice_clip = st.audio_input("Record voice", sample_rate=16000, key=f"dock_mic_{nonce}")
 
 with d_live:
     st.markdown('<div class="daltel-live-btn">', unsafe_allow_html=True)
@@ -535,13 +551,29 @@ with d_live:
         st.session_state.live_open = not st.session_state.live_open
         st.rerun()
     st.markdown("</div>", unsafe_allow_html=True)
+
+with d_clear:
+    if st.button("✕", key="dock_clear_btn", help="Clear draft & media", width="stretch"):
+        st.session_state.draft_preview = ""
+        st.session_state.last_audio_chunks = []
+        st.session_state.dock_nonce += 1
+        st.rerun()
+
 st.markdown("</div>", unsafe_allow_html=True)
 
 if st.session_state.live_open:
     with st.container(border=True):
-        st.caption("Live Camera & Voice — snap what you want explained and add a voice question.")
-        camera_snap = st.camera_input("Point camera at object", resolution="720p", key="live_cam")
-        live_voice = st.audio_input("Speak to Daltel AI", sample_rate=16000, key="live_voice")
+        st.caption(
+            "Live Camera & Voice — snap what you want explained and add a voice question."
+        )
+        if live_relay_url:
+            st.components.v1.iframe(live_relay_url, height=340, scrolling=False)
+        camera_snap = st.camera_input(
+            "Point camera at object", resolution="720p", key=f"live_cam_{nonce}"
+        )
+        live_voice = st.audio_input(
+            "Speak to Daltel AI", sample_rate=16000, key=f"live_voice_{nonce}"
+        )
         if live_voice is not None and voice_clip is None:
             voice_clip = live_voice
 
@@ -551,8 +583,12 @@ st.session_state.queued_prompt = None
 
 voice_hash = media_digest(voice_clip)
 cam_hash = media_digest(camera_snap)
-new_voice = bool(voice_clip is not None and voice_hash and voice_hash != st.session_state.last_voice_hash)
-new_cam = bool(camera_snap is not None and cam_hash and cam_hash != st.session_state.last_cam_hash)
+new_voice = bool(
+    voice_clip is not None and voice_hash and voice_hash != st.session_state.last_voice_hash
+)
+new_cam = bool(
+    camera_snap is not None and cam_hash and cam_hash != st.session_state.last_cam_hash
+)
 
 if prompt or new_voice or new_cam:
     if not gemini_client:
@@ -571,6 +607,8 @@ if prompt or new_voice or new_cam:
         user_text = "Explain what is in this camera photo clearly."
     else:
         user_text = "Listen carefully and answer every part of this voice note."
+
+    st.session_state.draft_preview = f"Last turn: {user_text}"
 
     storage_paths = []
     if uploaded_file is not None:
@@ -602,36 +640,20 @@ if prompt or new_voice or new_cam:
         if storage_paths:
             st.caption(f"Attached: `{', '.join(storage_paths)}`")
 
-    meta_note = ""
     with st.chat_message("assistant", avatar=AI_AVATAR):
         with st.spinner("Thinking..."):
-            if auto_fallback:
-                reply_text, used_model, skipped = generate_reply_with_fallback(
-                    client=gemini_client,
-                    preferred_model=st.session_state.model_name,
-                    mode=st.session_state.mode,
-                    history=st.session_state.messages[:-1],
-                    user_text=user_text,
-                    uploaded_file=uploaded_file,
-                    camera_snap=camera_snap if new_cam else None,
-                    voice_clip=voice_clip if new_voice else None,
-                )
-                if skipped:
-                    meta_note = f"Fallback used: `{used_model}` (after {', '.join(skipped)})"
-            else:
-                reply_text = _call_model_with_timeout(
-                    gemini_client,
-                    st.session_state.model_name,
-                    [f"User: {user_text}"],
-                )
+            reply_text, _used_model = generate_reply_with_fallback(
+                client=gemini_client,
+                mode=st.session_state.mode,
+                history=st.session_state.messages[:-1],
+                user_text=user_text,
+                uploaded_file=uploaded_file,
+                camera_snap=camera_snap if new_cam else None,
+                voice_clip=voice_clip if new_voice else None,
+            )
             st.markdown(reply_text)
-            if meta_note:
-                st.caption(meta_note)
 
-    assistant_entry = {"role": "assistant", "content": reply_text}
-    if meta_note:
-        assistant_entry["meta"] = meta_note
-    st.session_state.messages.append(assistant_entry)
+    st.session_state.messages.append({"role": "assistant", "content": reply_text})
 
     title = next(
         (m["content"] for m in st.session_state.messages if m["role"] == "user"),
@@ -652,13 +674,3 @@ if prompt or new_voice or new_cam:
                 st.rerun()
         except Exception as exc:
             st.caption(f"Voice playback skipped: {exc}")
-
-
-
-
-
-
-
-
-
-
