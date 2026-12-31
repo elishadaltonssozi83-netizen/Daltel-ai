@@ -3,12 +3,15 @@ import hashlib
 import io
 import os
 import re
+import time
+import urllib.parse
 import uuid
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timezone
 from pathlib import Path
 
 import streamlit as st
+import streamlit.components.v1 as components
 from google import genai
 from google.genai import types
 from gtts import gTTS
@@ -24,7 +27,7 @@ FALLBACK_ORDER = [
     "gemini-3.6-flash",
     "gemini-3.8-flash",
 ]
-MODEL_TIMEOUT_SECONDS = 25
+MODEL_TIMEOUT_SECONDS = 8
 LOGO_PATH = Path("assets/daltel_logo.png")
 USER_LOGO_PATH = Path("assets/user_logo.png")
 
@@ -75,6 +78,78 @@ SUGGESTIONS = [
     ("◎", "Give me a quick checklist for checking network logs"),
     ("▣", "Write a clear, polite reply to a customer inquiry"),
 ]
+
+SINGLE_BAR_HTML = """
+<div id="daltel-dock" style="
+  position:fixed;left:50%;bottom:max(10px,env(safe-area-inset-bottom));transform:translateX(-50%);
+  width:min(680px,calc(100vw - 18px));height:54px;
+  display:flex;align-items:center;gap:8px;padding:0 10px;
+  background:#141821;border:1px solid rgba(56,189,248,.35);
+  border-radius:999px;box-shadow:0 12px 32px rgba(0,0,0,.65);
+  font-family:system-ui,-apple-system,sans-serif;z-index:9999;box-sizing:border-box;
+">
+  <button id="dt-plus" type="button" title="Attach file" style="
+    width:36px;height:36px;border-radius:999px;border:none;flex:0 0 36px;
+    background:rgba(255,255,255,.08);color:#f8fafc;font-size:20px;cursor:pointer;
+  ">+</button>
+  <input id="dt-msg" type="text" placeholder="Ask Daltel AI..." autocomplete="off" style="
+    flex:1;min-width:0;border:none;outline:none;background:transparent;
+    color:#f8fafc;font-size:15px;
+  "/>
+  <button id="dt-send" type="button" title="Send" style="
+    width:34px;height:34px;border-radius:999px;border:none;flex:0 0 34px;
+    background:rgba(37,99,235,.28);color:#93c5fd;font-size:15px;cursor:pointer;
+  ">➤</button>
+  <button id="dt-mic" type="button" title="Voice input" style="
+    width:36px;height:36px;border-radius:999px;border:none;flex:0 0 36px;
+    background:transparent;color:#e2e8f0;font-size:17px;cursor:pointer;
+  ">🎙</button>
+  <button id="dt-live" type="button" title="Live camera & voice" style="
+    height:36px;padding:0 12px;border-radius:999px;border:none;flex:0 0 auto;
+    background:#16a34a;color:#fff;font-size:12px;font-weight:700;cursor:pointer;
+  ">LIVE</button>
+  <button id="dt-clear" type="button" title="Clear" style="
+    width:30px;height:30px;border-radius:999px;border:none;flex:0 0 30px;
+    background:transparent;color:#94a3b8;font-size:15px;cursor:pointer;
+  ">✕</button>
+</div>
+<script>
+(() => {
+  const input = document.getElementById("dt-msg");
+  const emit = (action) => {
+    try {
+      const parentWin = window.parent;
+      const url = new URL(parentWin.location.href);
+      url.searchParams.set("dt_action", action);
+      url.searchParams.set("dt_q", encodeURIComponent(input.value || ""));
+      url.searchParams.set("dt_ts", String(Date.now()));
+      parentWin.history.replaceState({}, "", url.toString());
+      parentWin.dispatchEvent(new PopStateEvent("popstate"));
+    } catch (e) {
+      // Sandboxed iframe blocked parent URL mutation; ignore safely.
+    }
+  };
+  document.getElementById("dt-send").addEventListener("click", () => {
+    emit("send");
+    input.value = "";
+  });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      emit("send");
+      input.value = "";
+    }
+  });
+  document.getElementById("dt-plus").addEventListener("click", () => emit("plus"));
+  document.getElementById("dt-mic").addEventListener("click", () => emit("mic"));
+  document.getElementById("dt-live").addEventListener("click", () => emit("live"));
+  document.getElementById("dt-clear").addEventListener("click", () => {
+    input.value = "";
+    emit("clear");
+  });
+})();
+</script>
+"""
 
 
 def get_secret(name: str, default: str = "") -> str:
@@ -132,6 +207,11 @@ def upload_bytes_to_supabase(
 def load_threads(supabase: Client | None) -> list[dict]:
     if not supabase:
         return []
+    now = time.monotonic()
+    cached = st.session_state.get("threads_cache")
+    cached_at = st.session_state.get("threads_cache_at", 0.0)
+    if cached is not None and (now - cached_at) < 30:
+        return cached
     try:
         res = (
             supabase.table(TABLE_NAME)
@@ -140,10 +220,13 @@ def load_threads(supabase: Client | None) -> list[dict]:
             .limit(25)
             .execute()
         )
-        return res.data or []
+        data = res.data or []
+        st.session_state.threads_cache = data
+        st.session_state.threads_cache_at = now
+        return data
     except Exception as exc:
         st.sidebar.warning(f"Could not load threads: {exc}")
-        return []
+        return cached or []
 
 
 def save_thread(
@@ -159,6 +242,7 @@ def save_thread(
     }
     try:
         supabase.table(TABLE_NAME).upsert(payload, on_conflict="thread_id").execute()
+        st.session_state.threads_cache_at = 0.0
     except Exception as exc:
         st.warning(f"Chat history not saved: {exc}")
 
@@ -245,9 +329,9 @@ def generate_reply_with_fallback(
     )
     contents.append(f"System style: {mode_instruction}")
 
-    for item in history[-5:]:
+    for item in history[-3:]:
         role_label = "User" if item.get("role") == "user" else "Assistant"
-        contents.append(f"{role_label}: {item.get('content', '')[:600]}")
+        contents.append(f"{role_label}: {item.get('content', '')[:450]}")
 
     if uploaded_file is not None:
         mime = uploaded_file.type or "application/octet-stream"
@@ -255,7 +339,7 @@ def generate_reply_with_fallback(
         if mime.startswith("image/") or mime == "application/pdf":
             contents.append(types.Part.from_bytes(data=data, mime_type=mime))
         elif mime.startswith("text/") or uploaded_file.name.lower().endswith(".txt"):
-            text_data = data.decode("utf-8", errors="replace")[:12000]
+            text_data = data.decode("utf-8", errors="replace")[:8000]
             contents.append(f"Attached file ({uploaded_file.name}):\n{text_data}")
 
     if camera_snap is not None:
@@ -289,6 +373,9 @@ def generate_reply_with_fallback(
         except FuturesTimeoutError as exc:
             last_exc = exc
         except Exception as exc:
+            msg = str(exc).lower()
+            if "api key" in msg or "permission" in msg or "401" in msg or "403" in msg:
+                raise
             last_exc = exc
 
     raise RuntimeError(f"All models failed. Last error: {last_exc}")
@@ -298,19 +385,54 @@ for key, default_val in {
     "thread_id": str(uuid.uuid4()),
     "messages": [],
     "last_audio_chunks": [],
-    "live_open": False,
+    "drawer_tab": None,  # None | "plus" | "mic" | "live"
     "mode": "Chat",
+    "reply_format": "Text only",
     "last_voice_hash": "",
     "last_cam_hash": "",
+    "last_dt_ts": "",
     "queued_prompt": None,
-    "draft_preview": "",
-    "dock_nonce": 0,
+    "media_nonce": 0,
+    "threads_cache": None,
+    "threads_cache_at": 0.0,
 }.items():
     if key not in st.session_state:
         st.session_state[key] = default_val
 
 gemini_client, supabase_client, missing_keys = init_clients()
 live_relay_url = get_secret("LIVE_RELAY_URL")
+
+# Handle query-param events from the single cylindrical bottom bar (with replay guard)
+qp = st.query_params
+dt_action = qp.get("dt_action", "")
+dt_ts = qp.get("dt_ts", "")
+dt_q_raw = qp.get("dt_q", "")
+if dt_action and dt_ts and dt_ts != st.session_state.last_dt_ts:
+    st.session_state.last_dt_ts = dt_ts
+    decoded_q = urllib.parse.unquote(dt_q_raw).strip()
+    if dt_action == "send" and decoded_q:
+        st.session_state.queued_prompt = decoded_q
+        st.session_state.drawer_tab = None
+    elif dt_action == "plus":
+        st.session_state.drawer_tab = (
+            None if st.session_state.drawer_tab == "plus" else "plus"
+        )
+    elif dt_action == "mic":
+        st.session_state.drawer_tab = (
+            None if st.session_state.drawer_tab == "mic" else "mic"
+        )
+    elif dt_action == "live":
+        st.session_state.drawer_tab = (
+            None if st.session_state.drawer_tab == "live" else "live"
+        )
+    elif dt_action == "clear":
+        st.session_state.drawer_tab = None
+        st.session_state.last_audio_chunks = []
+        st.session_state.queued_prompt = None
+        st.session_state.media_nonce += 1
+    for k in ("dt_action", "dt_q", "dt_ts"):
+        if k in st.query_params:
+            del st.query_params[k]
 
 st.markdown(
     """
@@ -322,7 +444,7 @@ st.markdown(
         white-space: nowrap;
     }
     .main .block-container {
-        padding-bottom: 7.5rem !important;
+        padding-bottom: 6.2rem !important;
     }
     [data-testid="stBottom"] {
         display: none !important;
@@ -349,71 +471,17 @@ st.markdown(
         font-weight: 500;
         letter-spacing: -0.02em;
     }
-    .daltel-preview-strip {
-        position: fixed;
-        left: 50%;
-        bottom: max(4.3rem, calc(env(safe-area-inset-bottom) + 3.8rem));
-        transform: translateX(-50%);
-        width: min(700px, calc(100vw - 1.2rem));
-        z-index: 998;
-        background: rgba(15, 23, 42, 0.92);
-        border: 1px solid rgba(56, 189, 248, 0.35);
-        border-radius: 999px;
-        padding: 0.28rem 0.85rem;
-        font-size: 0.86rem;
-        color: #E2E8F0;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-    }
-    .daltel-single-dock {
-        position: fixed;
-        left: 50%;
-        bottom: max(0.55rem, env(safe-area-inset-bottom));
-        transform: translateX(-50%);
-        width: min(700px, calc(100vw - 1rem));
-        z-index: 999;
-        background: #141821;
-        border: 1px solid rgba(56, 189, 248, 0.35);
-        border-radius: 999px;
-        padding: 0.35rem 0.55rem;
-        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
-    }
-    .daltel-single-dock [data-testid="stHorizontalBlock"] {
-        align-items: center !important;
-        gap: 0.3rem !important;
-    }
-    .daltel-single-dock .stTextInput input {
-        border: none !important;
-        background: transparent !important;
-        box-shadow: none !important;
-        padding-left: 0.25rem !important;
-        color: #F8FAFC !important;
-    }
-    .daltel-single-dock .stButton > button,
-    .daltel-single-dock [data-testid="stPopover"] > button {
-        border-radius: 999px !important;
-        border: none !important;
-        min-height: 2.45rem !important;
-        height: 2.45rem !important;
-        padding: 0 !important;
-    }
-    .daltel-live-btn .stButton > button {
-        background: #16A34A !important;
-        color: #FFFFFF !important;
-        font-weight: 600 !important;
-    }
     </style>
     <h1 class="sr-only">Daltel AI</h1>
     """,
     unsafe_allow_html=True,
 )
 
-# Clean top bar (no model selector clutter)
+# Clean top bar
 t1, t2, t3, t4 = st.columns([0.9, 5.4, 0.9, 0.9], vertical_alignment="center")
 with t1:
     if st.button("☰", key="nav_toggle", help="Chats & settings"):
-        st.info("Open the sidebar drawer (top-left `>>` on mobile) for chats and voice settings.")
+        st.info("Open the sidebar drawer (top-left `>>` on mobile) for chats and reply settings.")
 with t2:
     st.markdown(
         f'<div class="daltel-pill-brand"><img src="{AI_AVATAR}" width="22" style="border-radius:6px;" alt=""/><span>Daltel AI</span></div>',
@@ -426,8 +494,8 @@ with t3:
         st.session_state.last_audio_chunks = []
         st.session_state.last_voice_hash = ""
         st.session_state.last_cam_hash = ""
-        st.session_state.draft_preview = ""
-        st.session_state.dock_nonce += 1
+        st.session_state.drawer_tab = None
+        st.session_state.media_nonce += 1
         st.rerun()
 with t4:
     st.image(USER_AVATAR, width=34)
@@ -446,8 +514,8 @@ with st.sidebar:
         st.session_state.last_audio_chunks = []
         st.session_state.last_voice_hash = ""
         st.session_state.last_cam_hash = ""
-        st.session_state.draft_preview = ""
-        st.session_state.dock_nonce += 1
+        st.session_state.drawer_tab = None
+        st.session_state.media_nonce += 1
         st.rerun()
 
     for idx, row in enumerate(load_threads(supabase_client)):
@@ -460,14 +528,19 @@ with st.sidebar:
             st.rerun()
 
     st.divider()
-    st.header("Mode & Voice")
+    st.header("Customer Reply Settings")
     st.session_state.mode = st.radio(
-        "Reply mode",
+        "Style",
         ["Chat", "Task"],
         index=0 if st.session_state.mode == "Chat" else 1,
         horizontal=True,
     )
-    auto_speak = st.toggle("Read full reply aloud", value=True)
+    st.session_state.reply_format = st.radio(
+        "Reply output",
+        ["Text only", "Text + Voice"],
+        index=0 if st.session_state.reply_format == "Text only" else 1,
+        horizontal=True,
+    )
     tts_lang = st.selectbox("Voice language", ["en", "sw", "fr"], index=0)
 
 if not st.session_state.messages:
@@ -497,8 +570,9 @@ for msg in st.session_state.messages:
         if msg.get("storage_path"):
             st.caption(f"Attached: `{msg['storage_path']}`")
 
-if st.session_state.last_audio_chunks:
-    with st.expander("Voice reply", expanded=True):
+audio_placeholder = st.empty()
+if st.session_state.reply_format == "Text + Voice" and st.session_state.last_audio_chunks:
+    with audio_placeholder.expander("Voice reply", expanded=True):
         for part_idx, clip in enumerate(st.session_state.last_audio_chunks):
             if len(st.session_state.last_audio_chunks) > 1:
                 st.caption(f"Part {part_idx + 1} of {len(st.session_state.last_audio_chunks)}")
@@ -507,78 +581,37 @@ if st.session_state.last_audio_chunks:
 uploaded_file = None
 voice_clip = None
 camera_snap = None
-nonce = st.session_state.dock_nonce
+nonce = st.session_state.media_nonce
 
-if st.session_state.draft_preview:
-    st.markdown(
-        f'<div class="daltel-preview-strip">{st.session_state.draft_preview}</div>',
-        unsafe_allow_html=True,
-    )
-
-# Single cylindrical bottom control panel: [+] [Ask Daltel AI... ➤] [Mic] [Live] [✕]
-st.markdown('<div class="daltel-single-dock">', unsafe_allow_html=True)
-d_plus, d_input, d_mic, d_live, d_clear = st.columns(
-    [0.8, 5.6, 0.8, 1.15, 0.75], vertical_alignment="center"
-)
-
-with d_plus:
-    with st.popover("＋", width="stretch"):
-        uploaded_file = st.file_uploader(
-            "Photo or file",
-            type=["png", "jpg", "jpeg", "webp", "pdf", "txt"],
-            key=f"dock_uploader_{nonce}",
-        )
-
-with d_input:
-    with st.form(f"daltel_dock_form_{nonce}", clear_on_submit=True, border=False):
-        f_col, s_col = st.columns([7.8, 1.6], vertical_alignment="center")
-        with f_col:
-            form_prompt = st.text_input(
-                "Prompt",
-                placeholder="Ask Daltel AI...",
-                label_visibility="collapsed",
-            )
-        with s_col:
-            submitted = st.form_submit_button("➤", width="stretch")
-
-with d_mic:
-    with st.popover("🎙️", width="stretch"):
-        voice_clip = st.audio_input("Record voice", sample_rate=16000, key=f"dock_mic_{nonce}")
-
-with d_live:
-    st.markdown('<div class="daltel-live-btn">', unsafe_allow_html=True)
-    if st.button("Live", key="dock_live_btn", width="stretch"):
-        st.session_state.live_open = not st.session_state.live_open
-        st.rerun()
-    st.markdown("</div>", unsafe_allow_html=True)
-
-with d_clear:
-    if st.button("✕", key="dock_clear_btn", help="Clear draft & media", width="stretch"):
-        st.session_state.draft_preview = ""
-        st.session_state.last_audio_chunks = []
-        st.session_state.dock_nonce += 1
-        st.rerun()
-
-st.markdown("</div>", unsafe_allow_html=True)
-
-if st.session_state.live_open:
+# Contextual sheet only opens when the user taps +, Mic, or LIVE inside the single pill
+if st.session_state.drawer_tab == "plus":
     with st.container(border=True):
-        st.caption(
-            "Live Camera & Voice — snap what you want explained and add a voice question."
+        uploaded_file = st.file_uploader(
+            "Attach photo, PDF, or text file",
+            type=["png", "jpg", "jpeg", "webp", "pdf", "txt"],
+            key=f"sheet_upload_{nonce}",
         )
+elif st.session_state.drawer_tab == "mic":
+    with st.container(border=True):
+        voice_clip = st.audio_input(
+            "Record voice question", sample_rate=16000, key=f"sheet_mic_{nonce}"
+        )
+elif st.session_state.drawer_tab == "live":
+    with st.container(border=True):
+        st.caption("Live session — snap what you want explained or add a voice question.")
         if live_relay_url:
-            st.components.v1.iframe(live_relay_url, height=340, scrolling=False)
+            components.iframe(live_relay_url, height=340, scrolling=False)
         camera_snap = st.camera_input(
-            "Point camera at object", resolution="720p", key=f"live_cam_{nonce}"
+            "Point camera at object", resolution="720p", key=f"sheet_cam_{nonce}"
         )
-        live_voice = st.audio_input(
-            "Speak to Daltel AI", sample_rate=16000, key=f"live_voice_{nonce}"
+        voice_clip = st.audio_input(
+            "Speak about camera frame", sample_rate=16000, key=f"sheet_live_mic_{nonce}"
         )
-        if live_voice is not None and voice_clip is None:
-            voice_clip = live_voice
 
-typed_prompt = form_prompt if submitted else ""
-prompt = typed_prompt or st.session_state.queued_prompt
+# Render the single unified cylindrical bottom dock
+components.html(SINGLE_BAR_HTML, height=0)
+
+prompt = (st.session_state.queued_prompt or "").strip()
 st.session_state.queued_prompt = None
 
 voice_hash = media_digest(voice_clip)
@@ -600,15 +633,13 @@ if prompt or new_voice or new_cam:
         st.session_state.last_cam_hash = cam_hash
 
     if prompt:
-        user_text = prompt.strip()
+        user_text = prompt
     elif new_cam and new_voice:
         user_text = "Look at this camera frame and answer my voice question."
     elif new_cam:
         user_text = "Explain what is in this camera photo clearly."
     else:
         user_text = "Listen carefully and answer every part of this voice note."
-
-    st.session_state.draft_preview = f"Last turn: {user_text}"
 
     storage_paths = []
     if uploaded_file is not None:
@@ -666,11 +697,17 @@ if prompt or new_voice or new_cam:
         st.session_state.messages,
     )
 
-    if auto_speak or st.session_state.live_open:
+    if st.session_state.reply_format == "Text + Voice":
         try:
             chunks = synthesize_speech_chunks(reply_text, lang=tts_lang)
             if chunks:
                 st.session_state.last_audio_chunks = chunks
-                st.rerun()
+                with audio_placeholder.expander("Voice reply", expanded=True):
+                    for part_idx, clip in enumerate(chunks):
+                        if len(chunks) > 1:
+                            st.caption(f"Part {part_idx + 1} of {len(chunks)}")
+                        st.audio(clip, format="audio/mp3")
         except Exception as exc:
             st.caption(f"Voice playback skipped: {exc}")
+    else:
+        st.session_state.last_audio_chunks = []
