@@ -330,33 +330,70 @@ st.markdown(
         overflow: hidden; clip: rect(0 0 0 0);
         white-space: nowrap;
     }
+    .main .block-container {
+        padding-bottom: 6.2rem !important;
+    }
+    [data-testid="stBottom"] {
+        display: none !important;
+    }
     .daltel-topbar-badge {
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        padding: 0.42rem 1rem;
+        padding: 0.38rem 0.95rem;
         border-radius: 999px;
         background: #2563EB;
         color: #FFFFFF;
         font-weight: 600;
-        font-size: 0.92rem;
+        font-size: 0.9rem;
     }
     .daltel-welcome {
         text-align: center;
-        padding: 2.2rem 0.5rem 1.4rem 0.5rem;
+        padding: 2.1rem 0.5rem 1.2rem 0.5rem;
     }
     .daltel-welcome h2 {
         margin: 0.85rem 0 0 0;
-        font-size: 1.9rem;
+        font-size: 1.85rem;
         font-weight: 500;
         letter-spacing: -0.02em;
     }
-    .daltel-dock-wrap {
-        background: rgba(24, 26, 33, 0.96);
-        border: 1px solid rgba(148, 163, 184, 0.22);
-        border-radius: 28px;
-        padding: 0.55rem 0.75rem;
-        margin-top: 0.4rem;
+    /* Single unified bottom pill anchored near the phone mouthpiece */
+    .daltel-single-dock {
+        position: fixed;
+        left: 50%;
+        bottom: max(0.55rem, env(safe-area-inset-bottom));
+        transform: translateX(-50%);
+        width: min(700px, calc(100vw - 1rem));
+        z-index: 999;
+        background: #1B1D24;
+        border: 1px solid rgba(148, 163, 184, 0.24);
+        border-radius: 999px;
+        padding: 0.35rem 0.55rem;
+        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+    }
+    .daltel-single-dock [data-testid="stHorizontalBlock"] {
+        align-items: center !important;
+        gap: 0.35rem !important;
+    }
+    .daltel-single-dock .stTextInput input {
+        border: none !important;
+        background: transparent !important;
+        box-shadow: none !important;
+        padding-left: 0.25rem !important;
+        color: #F8FAFC !important;
+    }
+    .daltel-single-dock .stButton > button,
+    .daltel-single-dock [data-testid="stPopover"] > button {
+        border-radius: 999px !important;
+        border: none !important;
+        min-height: 2.45rem !important;
+        height: 2.45rem !important;
+        padding: 0 !important;
+    }
+    .daltel-live-btn .stButton > button {
+        background: #16A34A !important;
+        color: #FFFFFF !important;
+        font-weight: 600 !important;
     }
     </style>
     <h1 class="sr-only">Daltel AI</h1>
@@ -415,7 +452,9 @@ with st.sidebar:
             st.rerun()
 
     st.divider()
-    st.header("Voice & Speed")
+    st.header("Mode & Speed")
+    mode_choice = st.radio("Reply mode", ["Chat", "Task"], index=0 if st.session_state.mode == "Chat" else 1, horizontal=True)
+    st.session_state.mode = mode_choice
     auto_fallback = st.toggle("Auto fallback to fastest model", value=True)
     auto_speak = st.toggle("Read full reply aloud", value=True)
     tts_lang = st.selectbox("Voice language", ["en", "sw", "fr"], index=0)
@@ -458,24 +497,13 @@ if st.session_state.last_audio_chunks:
                 st.caption(f"Part {part_idx + 1} of {len(st.session_state.last_audio_chunks)}")
             st.audio(clip, format="audio/mp3")
 
-# Mode pills above the dock
-m1, m2, _ = st.columns([1.2, 1.2, 4.6])
-with m1:
-    if st.button("Chat", key="mode_chat", type="primary" if st.session_state.mode == "Chat" else "secondary"):
-        st.session_state.mode = "Chat"
-        st.rerun()
-with m2:
-    if st.button("Task", key="mode_task", type="primary" if st.session_state.mode == "Task" else "secondary"):
-        st.session_state.mode = "Task"
-        st.rerun()
-
 uploaded_file = None
 voice_clip = None
 camera_snap = None
 
-# Bottom control dock
-st.markdown('<div class="daltel-dock-wrap">', unsafe_allow_html=True)
-d_plus, d_input, d_mic, d_live = st.columns([0.9, 6.2, 0.9, 1.2], vertical_alignment="center")
+# Single unified bottom-pinned control panel: [+]  [Ask Daltel AI...]  [Mic]  [Live]
+st.markdown('<div class="daltel-single-dock">', unsafe_allow_html=True)
+d_plus, d_input, d_mic, d_live = st.columns([0.85, 6.25, 0.85, 1.15], vertical_alignment="center")
 
 with d_plus:
     with st.popover("＋", width="stretch"):
@@ -486,16 +514,27 @@ with d_plus:
         )
 
 with d_input:
-    typed_prompt = st.chat_input("Try @ for more...")
+    with st.form("daltel_dock_form", clear_on_submit=True, border=False):
+        f_col, s_col = st.columns([7.8, 1.6], vertical_alignment="center")
+        with f_col:
+            form_prompt = st.text_input(
+                "Prompt",
+                placeholder="Ask Daltel AI...",
+                label_visibility="collapsed",
+            )
+        with s_col:
+            submitted = st.form_submit_button("➤", width="stretch")
 
 with d_mic:
     with st.popover("🎙️", width="stretch"):
         voice_clip = st.audio_input("Record voice", sample_rate=16000, key="dock_mic")
 
 with d_live:
-    if st.button("Live", key="dock_live_btn", type="primary" if st.session_state.live_open else "secondary", width="stretch"):
+    st.markdown('<div class="daltel-live-btn">', unsafe_allow_html=True)
+    if st.button("Live", key="dock_live_btn", width="stretch"):
         st.session_state.live_open = not st.session_state.live_open
         st.rerun()
+    st.markdown("</div>", unsafe_allow_html=True)
 st.markdown("</div>", unsafe_allow_html=True)
 
 if st.session_state.live_open:
@@ -506,6 +545,7 @@ if st.session_state.live_open:
         if live_voice is not None and voice_clip is None:
             voice_clip = live_voice
 
+typed_prompt = form_prompt if submitted else ""
 prompt = typed_prompt or st.session_state.queued_prompt
 st.session_state.queued_prompt = None
 
@@ -612,8 +652,6 @@ if prompt or new_voice or new_cam:
                 st.rerun()
         except Exception as exc:
             st.caption(f"Voice playback skipped: {exc}")
-
-
 
 
 
