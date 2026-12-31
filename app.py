@@ -104,7 +104,7 @@ SINGLE_BAR_HTML = """
     width:36px;height:36px;border-radius:999px;border:none;flex:0 0 36px;
     background:transparent;color:#e2e8f0;font-size:17px;cursor:pointer;
   ">🎙</button>
-  <button id="dt-live" type="button" title="Live camera & voice" style="
+  <button id="dt-live" type="button" title="Live background session" style="
     height:36px;padding:0 12px;border-radius:999px;border:none;flex:0 0 auto;
     background:#16a34a;color:#fff;font-size:12px;font-weight:700;cursor:pointer;
   ">LIVE</button>
@@ -125,9 +125,7 @@ SINGLE_BAR_HTML = """
       url.searchParams.set("dt_ts", String(Date.now()));
       parentWin.history.replaceState({}, "", url.toString());
       parentWin.dispatchEvent(new PopStateEvent("popstate"));
-    } catch (e) {
-      // Sandboxed iframe blocked parent URL mutation; ignore safely.
-    }
+    } catch (e) {}
   };
   document.getElementById("dt-send").addEventListener("click", () => {
     emit("send");
@@ -315,6 +313,7 @@ def _call_model_with_timeout(
 def generate_reply_with_fallback(
     client: genai.Client,
     mode: str,
+    live_bg_mode: bool,
     history: list[dict],
     user_text: str,
     uploaded_file,
@@ -322,12 +321,18 @@ def generate_reply_with_fallback(
     voice_clip,
 ) -> tuple[str, str]:
     contents: list = []
-    mode_instruction = (
+    style = (
         "Break the answer into clear, actionable steps and checkboxes."
         if mode == "Task"
-        else "Be helpful, direct, and concise."
+        else "Be helpful, natural, spoken-friendly, and concise."
     )
-    contents.append(f"System style: {mode_instruction}")
+    if live_bg_mode:
+        style += (
+            " The user is in a Live background session: focus first on what is "
+            "visible in the background scene, objects, text, or surroundings, "
+            "then directly answer their spoken/typed question."
+        )
+    contents.append(f"System style: {style}")
 
     for item in history[-3:]:
         role_label = "User" if item.get("role") == "user" else "Assistant"
@@ -387,7 +392,7 @@ for key, default_val in {
     "last_audio_chunks": [],
     "drawer_tab": None,  # None | "plus" | "mic" | "live"
     "mode": "Chat",
-    "reply_format": "Text only",
+    "reply_format": "Text + Voice",
     "last_voice_hash": "",
     "last_cam_hash": "",
     "last_dt_ts": "",
@@ -402,7 +407,6 @@ for key, default_val in {
 gemini_client, supabase_client, missing_keys = init_clients()
 live_relay_url = get_secret("LIVE_RELAY_URL")
 
-# Handle query-param events from the single cylindrical bottom bar (with replay guard)
 qp = st.query_params
 dt_action = qp.get("dt_action", "")
 dt_ts = qp.get("dt_ts", "")
@@ -477,7 +481,6 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# Clean top bar
 t1, t2, t3, t4 = st.columns([0.9, 5.4, 0.9, 0.9], vertical_alignment="center")
 with t1:
     if st.button("☰", key="nav_toggle", help="Chats & settings"):
@@ -537,8 +540,8 @@ with st.sidebar:
     )
     st.session_state.reply_format = st.radio(
         "Reply output",
-        ["Text only", "Text + Voice"],
-        index=0 if st.session_state.reply_format == "Text only" else 1,
+        ["Text + Voice", "Text only"],
+        index=0 if st.session_state.reply_format == "Text + Voice" else 1,
         horizontal=True,
     )
     tts_lang = st.selectbox("Voice language", ["en", "sw", "fr"], index=0)
@@ -581,9 +584,9 @@ if st.session_state.reply_format == "Text + Voice" and st.session_state.last_aud
 uploaded_file = None
 voice_clip = None
 camera_snap = None
+live_bg_active = False
 nonce = st.session_state.media_nonce
 
-# Contextual sheet only opens when the user taps +, Mic, or LIVE inside the single pill
 if st.session_state.drawer_tab == "plus":
     with st.container(border=True):
         uploaded_file = st.file_uploader(
@@ -598,17 +601,19 @@ elif st.session_state.drawer_tab == "mic":
         )
 elif st.session_state.drawer_tab == "live":
     with st.container(border=True):
-        st.caption("Live session — snap what you want explained or add a voice question.")
+        st.caption("Live Background Session — speak and show what is around you.")
+        live_bg_active = True
         if live_relay_url:
             components.iframe(live_relay_url, height=340, scrolling=False)
         camera_snap = st.camera_input(
-            "Point camera at object", resolution="720p", key=f"sheet_cam_{nonce}"
+            "Capture background view", resolution="720p", key=f"sheet_cam_{nonce}"
         )
         voice_clip = st.audio_input(
-            "Speak about camera frame", sample_rate=16000, key=f"sheet_live_mic_{nonce}"
+            "Speak about what is in the background",
+            sample_rate=16000,
+            key=f"sheet_live_mic_{nonce}",
         )
 
-# Render the single unified cylindrical bottom dock
 components.html(SINGLE_BAR_HTML, height=0)
 
 prompt = (st.session_state.queued_prompt or "").strip()
@@ -635,9 +640,12 @@ if prompt or new_voice or new_cam:
     if prompt:
         user_text = prompt
     elif new_cam and new_voice:
-        user_text = "Look at this camera frame and answer my voice question."
+        user_text = (
+            "Explain what is in the background of this camera frame and answer my "
+            "spoken question clearly."
+        )
     elif new_cam:
-        user_text = "Explain what is in this camera photo clearly."
+        user_text = "Describe what is in the background and foreground of this camera frame."
     else:
         user_text = "Listen carefully and answer every part of this voice note."
 
@@ -672,10 +680,11 @@ if prompt or new_voice or new_cam:
             st.caption(f"Attached: `{', '.join(storage_paths)}`")
 
     with st.chat_message("assistant", avatar=AI_AVATAR):
-        with st.spinner("Thinking..."):
+        with st.spinner("Inspecting background and replying..."):
             reply_text, _used_model = generate_reply_with_fallback(
                 client=gemini_client,
                 mode=st.session_state.mode,
+                live_bg_mode=live_bg_active or new_cam,
                 history=st.session_state.messages[:-1],
                 user_text=user_text,
                 uploaded_file=uploaded_file,
@@ -711,3 +720,4 @@ if prompt or new_voice or new_cam:
             st.caption(f"Voice playback skipped: {exc}")
     else:
         st.session_state.last_audio_chunks = []
+
