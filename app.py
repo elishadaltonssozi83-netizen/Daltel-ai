@@ -4,7 +4,6 @@ import io
 import os
 import re
 import time
-import urllib.parse
 import uuid
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timezone
@@ -78,76 +77,6 @@ SUGGESTIONS = [
     ("◎", "Give me a quick checklist for checking network logs"),
     ("▣", "Write a clear, polite reply to a customer inquiry"),
 ]
-
-SINGLE_BAR_HTML = """
-<div id="daltel-dock" style="
-  position:fixed;left:50%;bottom:max(10px,env(safe-area-inset-bottom));transform:translateX(-50%);
-  width:min(680px,calc(100vw - 18px));height:54px;
-  display:flex;align-items:center;gap:8px;padding:0 10px;
-  background:#141821;border:1px solid rgba(56,189,248,.35);
-  border-radius:999px;box-shadow:0 12px 32px rgba(0,0,0,.65);
-  font-family:system-ui,-apple-system,sans-serif;z-index:9999;box-sizing:border-box;
-">
-  <button id="dt-plus" type="button" title="Attach file" style="
-    width:36px;height:36px;border-radius:999px;border:none;flex:0 0 36px;
-    background:rgba(255,255,255,.08);color:#f8fafc;font-size:20px;cursor:pointer;
-  ">+</button>
-  <input id="dt-msg" type="text" placeholder="Ask Daltel AI..." autocomplete="off" style="
-    flex:1;min-width:0;border:none;outline:none;background:transparent;
-    color:#f8fafc;font-size:15px;
-  "/>
-  <button id="dt-send" type="button" title="Send" style="
-    width:34px;height:34px;border-radius:999px;border:none;flex:0 0 34px;
-    background:rgba(37,99,235,.28);color:#93c5fd;font-size:15px;cursor:pointer;
-  ">➤</button>
-  <button id="dt-mic" type="button" title="Voice chat" style="
-    width:36px;height:36px;border-radius:999px;border:none;flex:0 0 36px;
-    background:transparent;color:#e2e8f0;font-size:17px;cursor:pointer;
-  ">🎙</button>
-  <button id="dt-live" type="button" title="Live session" style="
-    height:36px;padding:0 12px;border-radius:999px;border:none;flex:0 0 auto;
-    background:#16a34a;color:#fff;font-size:12px;font-weight:700;cursor:pointer;
-  ">LIVE</button>
-  <button id="dt-clear" type="button" title="Clear" style="
-    width:30px;height:30px;border-radius:999px;border:none;flex:0 0 30px;
-    background:transparent;color:#94a3b8;font-size:15px;cursor:pointer;
-  ">✕</button>
-</div>
-<script>
-(() => {
-  const input = document.getElementById("dt-msg");
-  const emit = (action) => {
-    try {
-      const parentWin = window.parent;
-      const url = new URL(parentWin.location.href);
-      url.searchParams.set("dt_action", action);
-      url.searchParams.set("dt_q", encodeURIComponent(input.value || ""));
-      url.searchParams.set("dt_ts", String(Date.now()));
-      parentWin.history.replaceState({}, "", url.toString());
-      parentWin.dispatchEvent(new PopStateEvent("popstate"));
-    } catch (e) {}
-  };
-  document.getElementById("dt-send").addEventListener("click", () => {
-    emit("send");
-    input.value = "";
-  });
-  input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      emit("send");
-      input.value = "";
-    }
-  });
-  document.getElementById("dt-plus").addEventListener("click", () => emit("plus"));
-  document.getElementById("dt-mic").addEventListener("click", () => emit("mic"));
-  document.getElementById("dt-live").addEventListener("click", () => emit("live"));
-  document.getElementById("dt-clear").addEventListener("click", () => {
-    input.value = "";
-    emit("clear");
-  });
-})();
-</script>
-"""
 
 
 def get_secret(name: str, default: str = "") -> str:
@@ -406,7 +335,6 @@ for key, default_val in {
     "show_model_meta": False,
     "last_voice_hash": "",
     "last_cam_hash": "",
-    "last_dt_ts": "",
     "queued_prompt": None,
     "media_nonce": 0,
     "threads_cache": None,
@@ -418,37 +346,6 @@ for key, default_val in {
 gemini_client, supabase_client, missing_keys = init_clients()
 live_relay_url = get_secret("LIVE_RELAY_URL")
 
-qp = st.query_params
-dt_action = qp.get("dt_action", "")
-dt_ts = qp.get("dt_ts", "")
-dt_q_raw = qp.get("dt_q", "")
-if dt_action and dt_ts and dt_ts != st.session_state.last_dt_ts:
-    st.session_state.last_dt_ts = dt_ts
-    decoded_q = urllib.parse.unquote(dt_q_raw).strip()
-    if dt_action == "send" and decoded_q:
-        st.session_state.queued_prompt = decoded_q
-        st.session_state.drawer_tab = None
-    elif dt_action == "plus":
-        st.session_state.drawer_tab = (
-            None if st.session_state.drawer_tab == "plus" else "plus"
-        )
-    elif dt_action == "mic":
-        st.session_state.drawer_tab = (
-            None if st.session_state.drawer_tab == "mic" else "mic"
-        )
-    elif dt_action == "live":
-        st.session_state.drawer_tab = (
-            None if st.session_state.drawer_tab == "live" else "live"
-        )
-    elif dt_action == "clear":
-        st.session_state.drawer_tab = None
-        st.session_state.last_audio_chunks = []
-        st.session_state.queued_prompt = None
-        st.session_state.media_nonce += 1
-    for k in ("dt_action", "dt_q", "dt_ts"):
-        if k in st.query_params:
-            del st.query_params[k]
-
 st.markdown(
     """
     <style>
@@ -459,10 +356,7 @@ st.markdown(
         white-space: nowrap;
     }
     .main .block-container {
-        padding-bottom: 6.2rem !important;
-    }
-    [data-testid="stBottom"] {
-        display: none !important;
+        padding-bottom: 6.5rem !important;
     }
     .daltel-pill-brand {
         display: inline-flex;
@@ -478,13 +372,19 @@ st.markdown(
     }
     .daltel-welcome {
         text-align: center;
-        padding: 2.2rem 0.5rem 1.2rem 0.5rem;
+        padding: 2rem 0.5rem 1.1rem 0.5rem;
     }
     .daltel-welcome h2 {
-        margin: 0.85rem 0 0 0;
-        font-size: 1.85rem;
+        margin: 0.8rem 0 0 0;
+        font-size: 1.8rem;
         font-weight: 500;
         letter-spacing: -0.02em;
+    }
+    .daltel-live-btn .stButton > button {
+        background: #16A34A !important;
+        color: #FFFFFF !important;
+        font-weight: 700 !important;
+        border: none !important;
     }
     </style>
     <h1 class="sr-only">Daltel AI</h1>
@@ -492,6 +392,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+# Header bar
 t1, t2, t3, t4 = st.columns([0.9, 5.4, 0.9, 0.9], vertical_alignment="center")
 with t1:
     if st.button("☰", key="nav_toggle", help="Chats & settings"):
@@ -599,6 +500,7 @@ camera_snap = None
 live_bg_active = False
 nonce = st.session_state.media_nonce
 
+# Contextual sheet only when +, Voice, or LIVE is toggled
 if st.session_state.drawer_tab == "plus":
     with st.container(border=True):
         uploaded_file = st.file_uploader(
@@ -613,7 +515,7 @@ elif st.session_state.drawer_tab == "mic":
         )
 elif st.session_state.drawer_tab == "live":
     with st.container(border=True):
-        st.caption("Live session — capture what is in the background and ask by voice.")
+        st.caption("LIVE background session — capture what is around you and speak.")
         live_bg_active = True
         if live_relay_url:
             components.iframe(live_relay_url, height=340, scrolling=False)
@@ -626,9 +528,32 @@ elif st.session_state.drawer_tab == "live":
             key=f"sheet_live_mic_{nonce}",
         )
 
-components.html(SINGLE_BAR_HTML, height=0)
+# Reliable native action strip: + | Voice | LIVE | Clear
+b_plus, b_mic, b_live, b_clear = st.columns([1.2, 1.8, 1.8, 1.2])
+with b_plus:
+    if st.button("＋", key="bar_plus", help="Upload photo or file", width="stretch"):
+        st.session_state.drawer_tab = None if st.session_state.drawer_tab == "plus" else "plus"
+        st.rerun()
+with b_mic:
+    if st.button("🎙️ Voice", key="bar_mic", help="Record voice message", width="stretch"):
+        st.session_state.drawer_tab = None if st.session_state.drawer_tab == "mic" else "mic"
+        st.rerun()
+with b_live:
+    st.markdown('<div class="daltel-live-btn">', unsafe_allow_html=True)
+    if st.button("LIVE", key="bar_live", help="Live camera & voice session", width="stretch"):
+        st.session_state.drawer_tab = None if st.session_state.drawer_tab == "live" else "live"
+        st.rerun()
+    st.markdown("</div>", unsafe_allow_html=True)
+with b_clear:
+    if st.button("✕", key="bar_clear", help="Close panel & clear audio", width="stretch"):
+        st.session_state.drawer_tab = None
+        st.session_state.last_audio_chunks = []
+        st.session_state.media_nonce += 1
+        st.rerun()
 
-prompt = (st.session_state.queued_prompt or "").strip()
+# Always-visible native bottom text input
+typed_prompt = st.chat_input("Ask Daltel AI...")
+prompt = (typed_prompt or st.session_state.queued_prompt or "").strip()
 st.session_state.queued_prompt = None
 
 voice_hash = media_digest(voice_clip)
@@ -747,4 +672,5 @@ if prompt or new_voice or new_cam:
             st.caption(f"Voice playback skipped: {exc}")
     else:
         st.session_state.last_audio_chunks = []
+
 
