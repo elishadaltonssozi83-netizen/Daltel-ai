@@ -26,7 +26,10 @@ FALLBACK_ORDER = [
     "gemini-3.6-flash",
     "gemini-3.8-flash",
 ]
-MODEL_TIMEOUT_SECONDS = 8
+MODEL_TIMEOUT_SECONDS = 12
+MAX_INPUT_CHARS = 6000
+MAX_SESSION_TURNS = 60
+COOLDOWN_SECONDS = 1.5
 LOGO_PATH = Path("assets/daltel_logo.png")
 USER_LOGO_PATH = Path("assets/user_logo.png")
 
@@ -73,10 +76,23 @@ AI_AVATAR = str(LOGO_PATH) if LOGO_PATH.exists() else DALTEL_AVATAR_URI
 USER_AVATAR = str(USER_LOGO_PATH) if USER_LOGO_PATH.exists() else USER_AVATAR_URI
 
 SUGGESTIONS = [
-    ("✦", "Compare laptop specs for coding, design, and everyday work"),
-    ("◎", "Give me a quick checklist for checking network logs"),
-    ("▣", "Write a clear, polite reply to a customer inquiry"),
+    ("✦", "Explain cybersecurity: definition, core pillars, threats, and how to start"),
+    ("◎", "Compare laptop specs for coding, cybersecurity labs, and everyday work"),
+    ("▣", "Draft a clear, polite customer support reply and next steps"),
 ]
+
+SECRET_PATTERNS = [
+    re.compile(r"AIza[0-9A-Za-z\-_]{20,}"),
+    re.compile(r"(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*['\"]?[A-Za-z0-9_\-\.]{10,}"),
+    re.compile(r"Bearer\s+[A-Za-z0-9\-\._~\+/]+=*"),
+]
+
+
+def redact_secrets(text: str) -> str:
+    redacted = text
+    for pat in SECRET_PATTERNS:
+        redacted = pat.sub("[REDACTED]", redacted)
+    return redacted
 
 
 def get_secret(name: str, default: str = "") -> str:
@@ -88,9 +104,28 @@ def get_secret(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
 
 
+def normalize_supabase_url(raw_url: str) -> str:
+    cleaned = raw_url.strip().rstrip("/")
+    for suffix in ("/rest/v1", "/auth/v1", "/storage/v1"):
+        if cleaned.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)].rstrip("/")
+    return cleaned
+
+
+@st.cache_resource
+def _cached_clients(
+    gemini_key: str, supabase_url: str, supabase_key: str
+) -> tuple[genai.Client | None, Client | None]:
+    g_client = genai.Client(api_key=gemini_key) if gemini_key else None
+    s_client = None
+    if supabase_url and supabase_key:
+        s_client = create_client(supabase_url, supabase_key)
+    return g_client, s_client
+
+
 def init_clients() -> tuple[genai.Client | None, Client | None, list[str]]:
     gemini_key = get_secret("GEMINI_API_KEY")
-    supabase_url = get_secret("SUPABASE_URL")
+    supabase_url = normalize_supabase_url(get_secret("SUPABASE_URL"))
     publishable_key = get_secret("SUPABASE_KEY")
     secret_key = get_secret("SUPABASE_SECRET_KEY")
 
@@ -102,13 +137,14 @@ def init_clients() -> tuple[genai.Client | None, Client | None, list[str]]:
     if not (publishable_key or secret_key):
         missing.append("SUPABASE_KEY (or SUPABASE_SECRET_KEY)")
 
-    gemini_client = genai.Client(api_key=gemini_key) if gemini_key else None
     supabase_key = secret_key or publishable_key
-    supabase_client = (
-        create_client(supabase_url, supabase_key)
-        if (supabase_url and supabase_key)
-        else None
-    )
+    gemini_client, supabase_client = None, None
+    try:
+        gemini_client, supabase_client = _cached_clients(
+            gemini_key, supabase_url, supabase_key
+        )
+    except Exception as exc:
+        st.warning(f"Client initialization issue: {exc}")
     return gemini_client, supabase_client, missing
 
 
@@ -157,21 +193,56 @@ def load_threads(supabase: Client | None) -> list[dict]:
 
 
 def save_thread(
-    supabase: Client | None, thread_id: str, title: str, messages: list[dict]
+    supabase: Client | None,
+    thread_id: str,
+    title: str,
+    messages: list[dict],
+    redact_before_save: bool = True,
 ) -> None:
     if not supabase:
         return
+    clean_messages = []
+    for m in messages:
+        content = str(m.get("content", ""))
+        if redact_before_save:
+            content = redact_secrets(content)
+        entry = {
+            "role": str(m.get("role", "user")),
+            "content": content,
+        }
+        if m.get("meta"):
+            entry["meta"] = str(m["meta"])
+        if m.get("storage_path"):
+            entry["storage_path"] = str(m["storage_path"])
+        if m.get("rating"):
+            entry["rating"] = str(m["rating"])
+        clean_messages.append(entry)
+
+    safe_title = redact_secrets((title or "New Chat")[:80])
     payload = {
-        "thread_id": thread_id,
-        "title": title[:80] or "New Chat",
-        "messages": messages,
+        "thread_id": str(thread_id),
+        "title": safe_title,
+        "messages": clean_messages,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
     try:
         supabase.table(TABLE_NAME).upsert(payload, on_conflict="thread_id").execute()
         st.session_state.threads_cache_at = 0.0
+        st.session_state.last_save_error = ""
     except Exception as exc:
-        st.warning(f"Chat history not saved: {exc}")
+        err_msg = str(exc)
+        st.session_state.last_save_error = err_msg
+        st.warning(f"Chat history not saved [message: {err_msg}]")
+
+
+def delete_thread(supabase: Client | None, thread_id: str) -> None:
+    if not supabase:
+        return
+    try:
+        supabase.table(TABLE_NAME).delete().eq("thread_id", thread_id).execute()
+        st.session_state.threads_cache_at = 0.0
+    except Exception as exc:
+        st.sidebar.warning(f"Could not delete chat: {exc}")
 
 
 def split_for_tts(text: str, max_chars: int = 900) -> list[str]:
@@ -242,6 +313,7 @@ def _call_model_with_timeout(
 def generate_reply_with_fallback(
     client: genai.Client,
     mode: str,
+    depth: str,
     live_bg_mode: bool,
     history: list[dict],
     user_text: str,
@@ -250,21 +322,30 @@ def generate_reply_with_fallback(
     voice_clip,
 ) -> tuple[str, str]:
     contents: list = []
-    style = (
-        "Break the answer into clear, actionable steps and checkboxes."
-        if mode == "Task"
-        else "Be helpful, natural, spoken-friendly, and concise."
-    )
-    if live_bg_mode:
-        style += (
-            " Focus first on what is visible in the background scene, objects, "
-            "or surroundings, then answer the user's question directly."
-        )
-    contents.append(f"System style: {style}")
 
-    for item in history[-3:]:
+    depth_rules = (
+        "Give a thorough, well-structured explanation: start with a clear definition, "
+        "then cover how it works, key components/pillars, real-world examples, "
+        "common pitfalls/risks, and practical next steps."
+        if depth == "Deep & thorough"
+        else "Give a clear, direct answer with a brief example and next step."
+    )
+    style_rules = (
+        "Format as actionable steps and checklists."
+        if mode == "Task"
+        else "Use clean headings and bullets so it is easy to read and listen to."
+    )
+    bg_rules = (
+        " Focus first on what is visible in the background scene, objects, text, "
+        "or surroundings, then answer the user's question thoroughly."
+        if live_bg_mode
+        else ""
+    )
+    contents.append(f"System style: {depth_rules} {style_rules}{bg_rules}")
+
+    for item in history[-4:]:
         role_label = "User" if item.get("role") == "user" else "Assistant"
-        contents.append(f"{role_label}: {item.get('content', '')[:450]}")
+        contents.append(f"{role_label}: {item.get('content', '')[:600]}")
 
     if uploaded_file is not None:
         mime = uploaded_file.type or "application/octet-stream"
@@ -314,6 +395,16 @@ def generate_reply_with_fallback(
     raise RuntimeError(f"All models failed. Last error: {last_exc}")
 
 
+def export_transcript_markdown(messages: list[dict]) -> str:
+    lines = ["# Daltel AI Chat Export", ""]
+    for m in messages:
+        who = "You" if m.get("role") == "user" else "Daltel AI"
+        lines.append(f"## {who}")
+        lines.append(m.get("content", ""))
+        lines.append("")
+    return "\n".join(lines)
+
+
 def reset_session_state() -> None:
     st.session_state.thread_id = str(uuid.uuid4())
     st.session_state.messages = []
@@ -328,13 +419,18 @@ for key, default_val in {
     "thread_id": str(uuid.uuid4()),
     "messages": [],
     "last_audio_chunks": [],
-    "drawer_tab": None,  # None | "plus" | "mic" | "live"
+    "drawer_tab": None,
     "mode": "Chat",
+    "depth": "Deep & thorough",
     "reply_format": "Text + Voice",
     "auto_fallback": True,
     "show_model_meta": False,
+    "redact_secrets": True,
+    "session_turns": 0,
+    "last_request_at": 0.0,
     "last_voice_hash": "",
     "last_cam_hash": "",
+    "last_save_error": "",
     "queued_prompt": None,
     "media_nonce": 0,
     "threads_cache": None,
@@ -392,11 +488,10 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# Header bar
 t1, t2, t3, t4 = st.columns([0.9, 5.4, 0.9, 0.9], vertical_alignment="center")
 with t1:
     if st.button("☰", key="nav_toggle", help="Chats & settings"):
-        st.info("Open the sidebar drawer (top-left `>>` on mobile) for chats and reply settings.")
+        st.info("Open the sidebar drawer (top-left `>>` on mobile) for chats, export, and settings.")
 with t2:
     st.markdown(
         f'<div class="daltel-pill-brand"><img src="{AI_AVATAR}" width="22" style="border-radius:6px;" alt=""/><span>Daltel AI</span></div>',
@@ -421,21 +516,47 @@ with st.sidebar:
         reset_session_state()
         st.rerun()
 
+    search_q = st.text_input("Search chats", placeholder="Filter titles...").strip().lower()
     for idx, row in enumerate(load_threads(supabase_client)):
         tid = row.get("thread_id") or f"row_{idx}"
         label = row.get("title") or tid[:8]
-        if st.button(label, key=f"t_{idx}_{tid}", width="stretch"):
-            st.session_state.thread_id = tid
-            st.session_state.messages = row.get("messages") or []
-            st.session_state.last_audio_chunks = []
-            st.rerun()
+        if search_q and search_q not in label.lower():
+            continue
+        c_open, c_del = st.columns([6.5, 1.5])
+        with c_open:
+            if st.button(label, key=f"t_{idx}_{tid}", width="stretch"):
+                st.session_state.thread_id = tid
+                st.session_state.messages = row.get("messages") or []
+                st.session_state.last_audio_chunks = []
+                st.rerun()
+        with c_del:
+            if st.button("🗑", key=f"del_{idx}_{tid}", help="Delete chat"):
+                delete_thread(supabase_client, tid)
+                if st.session_state.thread_id == tid:
+                    reset_session_state()
+                st.rerun()
+
+    if st.session_state.messages:
+        st.download_button(
+            "Export chat (.md)",
+            data=export_transcript_markdown(st.session_state.messages),
+            file_name=f"daltel_chat_{st.session_state.thread_id[:8]}.md",
+            mime="text/markdown",
+            width="stretch",
+        )
 
     st.divider()
-    st.header("Chat & Voice Settings")
+    st.header("Client Settings")
     st.session_state.mode = st.radio(
         "Style",
         ["Chat", "Task"],
         index=0 if st.session_state.mode == "Chat" else 1,
+        horizontal=True,
+    )
+    st.session_state.depth = st.radio(
+        "Explanation depth",
+        ["Deep & thorough", "Short"],
+        index=0 if st.session_state.depth == "Deep & thorough" else 1,
         horizontal=True,
     )
     st.session_state.reply_format = st.radio(
@@ -448,11 +569,18 @@ with st.sidebar:
         "Auto fallback to fastest model",
         value=st.session_state.auto_fallback,
     )
+    st.session_state.redact_secrets = st.toggle(
+        "Auto-redact keys in saved chats",
+        value=st.session_state.redact_secrets,
+    )
     st.session_state.show_model_meta = st.toggle(
         "Show model used",
         value=st.session_state.show_model_meta,
     )
     tts_lang = st.selectbox("Voice language", ["en", "sw", "fr"], index=0)
+    st.caption(
+        f"Turns this session: {st.session_state.session_turns}/{MAX_SESSION_TURNS}"
+    )
 
 if not st.session_state.messages:
     st.markdown(
@@ -476,7 +604,7 @@ if not st.session_state.messages:
                 st.session_state.queued_prompt = text
                 st.rerun()
 
-for msg in st.session_state.messages:
+for msg_idx, msg in enumerate(st.session_state.messages):
     role = msg.get("role", "user")
     avatar = AI_AVATAR if role == "assistant" else USER_AVATAR
     with st.chat_message(role, avatar=avatar):
@@ -485,6 +613,43 @@ for msg in st.session_state.messages:
             st.caption(msg["meta"])
         if msg.get("storage_path"):
             st.caption(f"Attached: `{msg['storage_path']}`")
+        if role == "assistant":
+            r_up, r_dn, r_reg = st.columns([1, 1, 3])
+            with r_up:
+                if st.button("👍", key=f"up_{msg_idx}"):
+                    msg["rating"] = "up"
+                    save_thread(
+                        supabase_client,
+                        st.session_state.thread_id,
+                        st.session_state.messages[0].get("content", "Daltel Chat"),
+                        st.session_state.messages,
+                        redact_before_save=st.session_state.redact_secrets,
+                    )
+            with r_dn:
+                if st.button("👎", key=f"dn_{msg_idx}"):
+                    msg["rating"] = "down"
+                    save_thread(
+                        supabase_client,
+                        st.session_state.thread_id,
+                        st.session_state.messages[0].get("content", "Daltel Chat"),
+                        st.session_state.messages,
+                        redact_before_save=st.session_state.redact_secrets,
+                    )
+            if msg_idx == len(st.session_state.messages) - 1:
+                with r_reg:
+                    if st.button("↻ Regenerate", key=f"reg_{msg_idx}"):
+                        prev_user = next(
+                            (
+                                m.get("content", "")
+                                for m in reversed(st.session_state.messages[:-1])
+                                if m.get("role") == "user"
+                            ),
+                            "",
+                        )
+                        if prev_user:
+                            st.session_state.messages.pop()
+                            st.session_state.queued_prompt = prev_user
+                            st.rerun()
 
 audio_placeholder = st.empty()
 if st.session_state.reply_format == "Text + Voice" and st.session_state.last_audio_chunks:
@@ -500,7 +665,6 @@ camera_snap = None
 live_bg_active = False
 nonce = st.session_state.media_nonce
 
-# Contextual sheet only when +, Voice, or LIVE is toggled
 if st.session_state.drawer_tab == "plus":
     with st.container(border=True):
         uploaded_file = st.file_uploader(
@@ -528,7 +692,6 @@ elif st.session_state.drawer_tab == "live":
             key=f"sheet_live_mic_{nonce}",
         )
 
-# Reliable native action strip: + | Voice | LIVE | Clear
 b_plus, b_mic, b_live, b_clear = st.columns([1.2, 1.8, 1.8, 1.2])
 with b_plus:
     if st.button("＋", key="bar_plus", help="Upload photo or file", width="stretch"):
@@ -551,7 +714,6 @@ with b_clear:
         st.session_state.media_nonce += 1
         st.rerun()
 
-# Always-visible native bottom text input
 typed_prompt = st.chat_input("Ask Daltel AI...")
 prompt = (typed_prompt or st.session_state.queued_prompt or "").strip()
 st.session_state.queued_prompt = None
@@ -568,6 +730,15 @@ new_cam = bool(
 if prompt or new_voice or new_cam:
     if not gemini_client:
         st.stop()
+    if st.session_state.session_turns >= MAX_SESSION_TURNS:
+        st.warning("Session turn limit reached. Start a New Chat to continue.")
+        st.stop()
+
+    now_mono = time.monotonic()
+    if (now_mono - st.session_state.last_request_at) < COOLDOWN_SECONDS:
+        st.info("Please wait a moment before sending another request.")
+        st.stop()
+    st.session_state.last_request_at = now_mono
 
     if new_voice:
         st.session_state.last_voice_hash = voice_hash
@@ -575,7 +746,7 @@ if prompt or new_voice or new_cam:
         st.session_state.last_cam_hash = cam_hash
 
     if prompt:
-        user_text = prompt
+        user_text = prompt[:MAX_INPUT_CHARS]
     elif new_cam and new_voice:
         user_text = (
             "Explain what is in the background of this camera frame and answer my "
@@ -610,6 +781,7 @@ if prompt or new_voice or new_cam:
     if storage_paths:
         user_entry["storage_path"] = ", ".join(storage_paths)
     st.session_state.messages.append(user_entry)
+    st.session_state.session_turns += 1
 
     with st.chat_message("user", avatar=USER_AVATAR):
         st.markdown(user_text)
@@ -623,6 +795,7 @@ if prompt or new_voice or new_cam:
                 reply_text, used_model = generate_reply_with_fallback(
                     client=gemini_client,
                     mode=st.session_state.mode,
+                    depth=st.session_state.depth,
                     live_bg_mode=live_bg_active or new_cam,
                     history=st.session_state.messages[:-1],
                     user_text=user_text,
@@ -656,6 +829,7 @@ if prompt or new_voice or new_cam:
         st.session_state.thread_id,
         title,
         st.session_state.messages,
+        redact_before_save=st.session_state.redact_secrets,
     )
 
     if st.session_state.reply_format == "Text + Voice":
@@ -672,5 +846,6 @@ if prompt or new_voice or new_cam:
             st.caption(f"Voice playback skipped: {exc}")
     else:
         st.session_state.last_audio_chunks = []
+
 
 
