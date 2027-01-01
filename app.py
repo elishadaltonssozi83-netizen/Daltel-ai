@@ -100,11 +100,11 @@ SINGLE_BAR_HTML = """
     width:34px;height:34px;border-radius:999px;border:none;flex:0 0 34px;
     background:rgba(37,99,235,.28);color:#93c5fd;font-size:15px;cursor:pointer;
   ">➤</button>
-  <button id="dt-mic" type="button" title="Voice input" style="
+  <button id="dt-mic" type="button" title="Voice chat" style="
     width:36px;height:36px;border-radius:999px;border:none;flex:0 0 36px;
     background:transparent;color:#e2e8f0;font-size:17px;cursor:pointer;
   ">🎙</button>
-  <button id="dt-live" type="button" title="Live background session" style="
+  <button id="dt-live" type="button" title="Live session" style="
     height:36px;padding:0 12px;border-radius:999px;border:none;flex:0 0 auto;
     background:#16a34a;color:#fff;font-size:12px;font-weight:700;cursor:pointer;
   ">LIVE</button>
@@ -328,9 +328,8 @@ def generate_reply_with_fallback(
     )
     if live_bg_mode:
         style += (
-            " The user is in a Live background session: focus first on what is "
-            "visible in the background scene, objects, text, or surroundings, "
-            "then directly answer their spoken/typed question."
+            " Focus first on what is visible in the background scene, objects, "
+            "or surroundings, then answer the user's question directly."
         )
     contents.append(f"System style: {style}")
 
@@ -393,6 +392,7 @@ for key, default_val in {
     "drawer_tab": None,  # None | "plus" | "mic" | "live"
     "mode": "Chat",
     "reply_format": "Text + Voice",
+    "auto_fallback": True,
     "last_voice_hash": "",
     "last_cam_hash": "",
     "last_dt_ts": "",
@@ -531,7 +531,7 @@ with st.sidebar:
             st.rerun()
 
     st.divider()
-    st.header("Customer Reply Settings")
+    st.header("Chat & Voice Settings")
     st.session_state.mode = st.radio(
         "Style",
         ["Chat", "Task"],
@@ -543,6 +543,10 @@ with st.sidebar:
         ["Text + Voice", "Text only"],
         index=0 if st.session_state.reply_format == "Text + Voice" else 1,
         horizontal=True,
+    )
+    st.session_state.auto_fallback = st.toggle(
+        "Auto fallback to fastest model",
+        value=st.session_state.auto_fallback,
     )
     tts_lang = st.selectbox("Voice language", ["en", "sw", "fr"], index=0)
 
@@ -594,130 +598,5 @@ if st.session_state.drawer_tab == "plus":
             type=["png", "jpg", "jpeg", "webp", "pdf", "txt"],
             key=f"sheet_upload_{nonce}",
         )
-elif st.session_state.drawer_tab == "mic":
-    with st.container(border=True):
-        voice_clip = st.audio_input(
-            "Record voice question", sample_rate=16000, key=f"sheet_mic_{nonce}"
-        )
-elif st.session_state.drawer_tab == "live":
-    with st.container(border=True):
-        st.caption("Live Background Session — speak and show what is around you.")
-        live_bg_active = True
-        if live_relay_url:
-            components.iframe(live_relay_url, height=340, scrolling=False)
-        camera_snap = st.camera_input(
-            "Capture background view", resolution="720p", key=f"sheet_cam_{nonce}"
-        )
-        voice_clip = st.audio_input(
-            "Speak about what is in the background",
-            sample_rate=16000,
-            key=f"sheet_live_mic_{nonce}",
-        )
-
-components.html(SINGLE_BAR_HTML, height=0)
-
-prompt = (st.session_state.queued_prompt or "").strip()
-st.session_state.queued_prompt = None
-
-voice_hash = media_digest(voice_clip)
-cam_hash = media_digest(camera_snap)
-new_voice = bool(
-    voice_clip is not None and voice_hash and voice_hash != st.session_state.last_voice_hash
-)
-new_cam = bool(
-    camera_snap is not None and cam_hash and cam_hash != st.session_state.last_cam_hash
-)
-
-if prompt or new_voice or new_cam:
-    if not gemini_client:
-        st.stop()
-
-    if new_voice:
-        st.session_state.last_voice_hash = voice_hash
-    if new_cam:
-        st.session_state.last_cam_hash = cam_hash
-
-    if prompt:
-        user_text = prompt
-    elif new_cam and new_voice:
-        user_text = (
-            "Explain what is in the background of this camera frame and answer my "
-            "spoken question clearly."
-        )
-    elif new_cam:
-        user_text = "Describe what is in the background and foreground of this camera frame."
-    else:
-        user_text = "Listen carefully and answer every part of this voice note."
-
-    storage_paths = []
-    if uploaded_file is not None:
-        p = upload_bytes_to_supabase(
-            supabase_client,
-            uploaded_file.getvalue(),
-            uploaded_file.name,
-            uploaded_file.type or "application/octet-stream",
-        )
-        if p:
-            storage_paths.append(p)
-    if new_cam and camera_snap is not None:
-        p = upload_bytes_to_supabase(
-            supabase_client,
-            camera_snap.getvalue(),
-            "camera_snap.jpg",
-            camera_snap.type or "image/jpeg",
-        )
-        if p:
-            storage_paths.append(p)
-
-    user_entry = {"role": "user", "content": user_text}
-    if storage_paths:
-        user_entry["storage_path"] = ", ".join(storage_paths)
-    st.session_state.messages.append(user_entry)
-
-    with st.chat_message("user", avatar=USER_AVATAR):
-        st.markdown(user_text)
-        if storage_paths:
-            st.caption(f"Attached: `{', '.join(storage_paths)}`")
-
-    with st.chat_message("assistant", avatar=AI_AVATAR):
-        with st.spinner("Inspecting background and replying..."):
-            reply_text, _used_model = generate_reply_with_fallback(
-                client=gemini_client,
-                mode=st.session_state.mode,
-                live_bg_mode=live_bg_active or new_cam,
-                history=st.session_state.messages[:-1],
-                user_text=user_text,
-                uploaded_file=uploaded_file,
-                camera_snap=camera_snap if new_cam else None,
-                voice_clip=voice_clip if new_voice else None,
-            )
-            st.markdown(reply_text)
-
-    st.session_state.messages.append({"role": "assistant", "content": reply_text})
-
-    title = next(
-        (m["content"] for m in st.session_state.messages if m["role"] == "user"),
-        "Daltel Chat",
-    )
-    save_thread(
-        supabase_client,
-        st.session_state.thread_id,
-        title,
-        st.session_state.messages,
-    )
-
-    if st.session_state.reply_format == "Text + Voice":
-        try:
-            chunks = synthesize_speech_chunks(reply_text, lang=tts_lang)
-            if chunks:
-                st.session_state.last_audio_chunks = chunks
-                with audio_placeholder.expander("Voice reply", expanded=True):
-                    for part_idx, clip in enumerate(chunks):
-                        if len(chunks) > 1:
-                            st.caption(f"Part {part_idx + 1} of {len(chunks)}")
-                        st.audio(clip, format="audio/mp3")
-        except Exception as exc:
-            st.caption(f"Voice playback skipped: {exc}")
-    else:
-        st.session_state.last_audio_chunks = []
+elif st.
 
