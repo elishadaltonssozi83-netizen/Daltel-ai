@@ -385,6 +385,16 @@ def generate_reply_with_fallback(
     raise RuntimeError(f"All models failed. Last error: {last_exc}")
 
 
+def reset_session_state() -> None:
+    st.session_state.thread_id = str(uuid.uuid4())
+    st.session_state.messages = []
+    st.session_state.last_audio_chunks = []
+    st.session_state.last_voice_hash = ""
+    st.session_state.last_cam_hash = ""
+    st.session_state.drawer_tab = None
+    st.session_state.media_nonce += 1
+
+
 for key, default_val in {
     "thread_id": str(uuid.uuid4()),
     "messages": [],
@@ -393,6 +403,7 @@ for key, default_val in {
     "mode": "Chat",
     "reply_format": "Text + Voice",
     "auto_fallback": True,
+    "show_model_meta": False,
     "last_voice_hash": "",
     "last_cam_hash": "",
     "last_dt_ts": "",
@@ -492,13 +503,7 @@ with t2:
     )
 with t3:
     if st.button("✎", key="quick_new_chat", help="New chat"):
-        st.session_state.thread_id = str(uuid.uuid4())
-        st.session_state.messages = []
-        st.session_state.last_audio_chunks = []
-        st.session_state.last_voice_hash = ""
-        st.session_state.last_cam_hash = ""
-        st.session_state.drawer_tab = None
-        st.session_state.media_nonce += 1
+        reset_session_state()
         st.rerun()
 with t4:
     st.image(USER_AVATAR, width=34)
@@ -512,13 +517,7 @@ if missing_keys:
 with st.sidebar:
     st.header("Chats")
     if st.button("New Chat", width="stretch"):
-        st.session_state.thread_id = str(uuid.uuid4())
-        st.session_state.messages = []
-        st.session_state.last_audio_chunks = []
-        st.session_state.last_voice_hash = ""
-        st.session_state.last_cam_hash = ""
-        st.session_state.drawer_tab = None
-        st.session_state.media_nonce += 1
+        reset_session_state()
         st.rerun()
 
     for idx, row in enumerate(load_threads(supabase_client)):
@@ -548,6 +547,10 @@ with st.sidebar:
         "Auto fallback to fastest model",
         value=st.session_state.auto_fallback,
     )
+    st.session_state.show_model_meta = st.toggle(
+        "Show model used",
+        value=st.session_state.show_model_meta,
+    )
     tts_lang = st.selectbox("Voice language", ["en", "sw", "fr"], index=0)
 
 if not st.session_state.messages:
@@ -563,7 +566,10 @@ if not st.session_state.messages:
     for idx, (icon, text) in enumerate(SUGGESTIONS):
         c_icon, c_txt = st.columns([0.9, 9.1], vertical_alignment="center")
         with c_icon:
-            st.markdown(f"<div style='font-size:1.25rem;opacity:0.85;'>{icon}</div>", unsafe_allow_html=True)
+            st.markdown(
+                f"<div style='font-size:1.25rem;opacity:0.85;'>{icon}</div>",
+                unsafe_allow_html=True,
+            )
         with c_txt:
             if st.button(text, key=f"sug_{idx}", width="stretch"):
                 st.session_state.queued_prompt = text
@@ -574,6 +580,8 @@ for msg in st.session_state.messages:
     avatar = AI_AVATAR if role == "assistant" else USER_AVATAR
     with st.chat_message(role, avatar=avatar):
         st.markdown(msg.get("content", ""))
+        if msg.get("meta"):
+            st.caption(msg["meta"])
         if msg.get("storage_path"):
             st.caption(f"Attached: `{msg['storage_path']}`")
 
@@ -598,5 +606,145 @@ if st.session_state.drawer_tab == "plus":
             type=["png", "jpg", "jpeg", "webp", "pdf", "txt"],
             key=f"sheet_upload_{nonce}",
         )
-elif st.
+elif st.session_state.drawer_tab == "mic":
+    with st.container(border=True):
+        voice_clip = st.audio_input(
+            "Record voice chat", sample_rate=16000, key=f"sheet_mic_{nonce}"
+        )
+elif st.session_state.drawer_tab == "live":
+    with st.container(border=True):
+        st.caption("Live session — capture what is in the background and ask by voice.")
+        live_bg_active = True
+        if live_relay_url:
+            components.iframe(live_relay_url, height=340, scrolling=False)
+        camera_snap = st.camera_input(
+            "Capture background view", resolution="720p", key=f"sheet_cam_{nonce}"
+        )
+        voice_clip = st.audio_input(
+            "Speak about what is in the background",
+            sample_rate=16000,
+            key=f"sheet_live_mic_{nonce}",
+        )
+
+components.html(SINGLE_BAR_HTML, height=0)
+
+prompt = (st.session_state.queued_prompt or "").strip()
+st.session_state.queued_prompt = None
+
+voice_hash = media_digest(voice_clip)
+cam_hash = media_digest(camera_snap)
+new_voice = bool(
+    voice_clip is not None and voice_hash and voice_hash != st.session_state.last_voice_hash
+)
+new_cam = bool(
+    camera_snap is not None and cam_hash and cam_hash != st.session_state.last_cam_hash
+)
+
+if prompt or new_voice or new_cam:
+    if not gemini_client:
+        st.stop()
+
+    if new_voice:
+        st.session_state.last_voice_hash = voice_hash
+    if new_cam:
+        st.session_state.last_cam_hash = cam_hash
+
+    if prompt:
+        user_text = prompt
+    elif new_cam and new_voice:
+        user_text = (
+            "Explain what is in the background of this camera frame and answer my "
+            "voice question clearly."
+        )
+    elif new_cam:
+        user_text = "Describe what is in the background and foreground of this camera frame."
+    else:
+        user_text = "Listen carefully and answer every part of this voice note."
+
+    storage_paths = []
+    if uploaded_file is not None:
+        p = upload_bytes_to_supabase(
+            supabase_client,
+            uploaded_file.getvalue(),
+            uploaded_file.name,
+            uploaded_file.type or "application/octet-stream",
+        )
+        if p:
+            storage_paths.append(p)
+    if new_cam and camera_snap is not None:
+        p = upload_bytes_to_supabase(
+            supabase_client,
+            camera_snap.getvalue(),
+            "camera_snap.jpg",
+            camera_snap.type or "image/jpeg",
+        )
+        if p:
+            storage_paths.append(p)
+
+    user_entry = {"role": "user", "content": user_text}
+    if storage_paths:
+        user_entry["storage_path"] = ", ".join(storage_paths)
+    st.session_state.messages.append(user_entry)
+
+    with st.chat_message("user", avatar=USER_AVATAR):
+        st.markdown(user_text)
+        if storage_paths:
+            st.caption(f"Attached: `{', '.join(storage_paths)}`")
+
+    meta_note = ""
+    with st.chat_message("assistant", avatar=AI_AVATAR):
+        with st.spinner("Thinking..."):
+            if st.session_state.auto_fallback:
+                reply_text, used_model = generate_reply_with_fallback(
+                    client=gemini_client,
+                    mode=st.session_state.mode,
+                    live_bg_mode=live_bg_active or new_cam,
+                    history=st.session_state.messages[:-1],
+                    user_text=user_text,
+                    uploaded_file=uploaded_file,
+                    camera_snap=camera_snap if new_cam else None,
+                    voice_clip=voice_clip if new_voice else None,
+                )
+            else:
+                used_model = DEFAULT_MODEL
+                reply_text = _call_model_with_timeout(
+                    gemini_client,
+                    DEFAULT_MODEL,
+                    [f"User: {user_text}"],
+                )
+            st.markdown(reply_text)
+            if st.session_state.show_model_meta:
+                meta_note = f"Model: `{used_model}`"
+                st.caption(meta_note)
+
+    assistant_entry = {"role": "assistant", "content": reply_text}
+    if meta_note:
+        assistant_entry["meta"] = meta_note
+    st.session_state.messages.append(assistant_entry)
+
+    title = next(
+        (m["content"] for m in st.session_state.messages if m["role"] == "user"),
+        "Daltel Chat",
+    )
+    save_thread(
+        supabase_client,
+        st.session_state.thread_id,
+        title,
+        st.session_state.messages,
+    )
+
+    if st.session_state.reply_format == "Text + Voice":
+        try:
+            chunks = synthesize_speech_chunks(reply_text, lang=tts_lang)
+            if chunks:
+                st.session_state.last_audio_chunks = chunks
+                with audio_placeholder.expander("Voice reply", expanded=True):
+                    for part_idx, clip in enumerate(chunks):
+                        if len(chunks) > 1:
+                            st.caption(f"Part {part_idx + 1} of {len(chunks)}")
+                        st.audio(clip, format="audio/mp3")
+        except Exception as exc:
+            st.caption(f"Voice playback skipped: {exc}")
+    else:
+        st.session_state.last_audio_chunks = []
 
